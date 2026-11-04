@@ -1,17 +1,36 @@
 //! Application state. Ties the parsers to the renderer and does not know which UI calls it.
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::Path;
 
 use glam::Vec3;
 use molviz_core::{
-    Element, FrameSet, FrameSetKind, Section, Topology, TrajectorySource, Vibrations, detect_bonds,
+    CalcResult, Cell, Element, FrameClock, FrameSet, FrameSetKind, Section, Series, SeriesAxis,
+    Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, detect_bonds,
 };
 use molviz_render::{OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData};
-use molviz_vfs::{LocalDir, ReadSeek, Vfs};
+use molviz_vfs::{LocalDir, ReadSeek};
 
 const DEMO: &str = include_str!("../assets/benzene.xyz");
 const BOND_RADIUS: f32 = 0.12;
+/// Of atoms of unknown element, such as the extra points of force fields.
+const UNKNOWN_RADIUS: f32 = 0.12;
+/// Longer bonds in a periodic cell are taken to cross it and are not drawn, in angstroms.
+const MAX_PERIODIC_BOND: f32 = 4.0;
+/// Colours for atoms with a numeric type but no element yet, by type.
+const TYPE_COLORS: [[u8; 3]; 10] = [
+    [230, 159, 0],
+    [86, 180, 233],
+    [0, 158, 115],
+    [240, 228, 66],
+    [0, 114, 178],
+    [213, 94, 0],
+    [204, 121, 167],
+    [150, 150, 150],
+    [120, 70, 190],
+    [90, 200, 120],
+];
 /// Of the arrow of the atom that moves most, in angstroms.
 const ARROW_LENGTH: f32 = 1.4;
 pub const DEFAULT_AMPLITUDE: f32 = 0.35;
@@ -103,8 +122,15 @@ struct Molecule {
     frame: usize,
     positions: Vec<[f32; 3]>,
     comment: String,
+    cell: Option<Cell>,
     /// The mode being shown, scaled so that the atom that moves most moves by one angstrom.
     mode: Option<(usize, Vec<[f32; 3]>)>,
+    clock: FrameClock,
+    series: Vec<Series>,
+    type_table: BTreeMap<u32, TypeInfo>,
+    type_map: TypeMap,
+    /// Whether the bonds are the file's own, which a change of types leaves alone.
+    bonds_from_file: bool,
 }
 
 /// The view as `fit` left it, to fit again when the viewport changes shape before the user has
@@ -132,6 +158,8 @@ pub struct Viewer {
     pub period: f64,
     pub show_arrows: bool,
     pub labels: Labels,
+    /// The outline of the periodic cell, where there is one.
+    pub show_cell: bool,
     /// Find bonds again whenever the geometry changes, as for a scan that breaks bonds.
     auto_rebond: bool,
     style: AtomStyle,
@@ -157,6 +185,7 @@ impl Viewer {
             period: DEFAULT_PERIOD,
             show_arrows: false,
             labels: Labels::None,
+            show_cell: true,
             auto_rebond: false,
             style: AtomStyle::default(),
             molecule: None,
@@ -171,6 +200,7 @@ impl Viewer {
         self.open("benzene", Box::new(Cursor::new(DEMO.as_bytes())));
     }
 
+    /// Opens a file of the local file system, with what lies next to it that belongs to it.
     pub fn open_path(&mut self, path: &Path) {
         let name = path
             .file_name()
@@ -178,41 +208,49 @@ impl Viewer {
             .to_string_lossy()
             .into_owned();
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-        match LocalDir::new(folder.unwrap_or(Path::new("."))).open(&name) {
-            Ok(file) => self.open(&name, file),
-            Err(error) => self.error = Some(format!("{name}: {error}")),
-        }
+        let folder = LocalDir::new(folder.unwrap_or(Path::new(".")));
+        let result = molviz_io::open_with_neighbors(&folder, &name);
+        self.show(&name, result);
     }
 
     /// Replaces the molecule on success; on failure the current one stays.
     pub fn open(&mut self, name: &str, file: Box<dyn ReadSeek>) {
-        let result = molviz_io::open(file)
-            .map_err(|e| e.to_string())
-            .and_then(|mut result| {
-                // An optimization is shown at its result, a trajectory from its start.
-                let frame = match result.sections.first() {
-                    Some(Section::Frames(set)) if set.kind != FrameSetKind::Trajectory => {
-                        set.frames.last().copied().unwrap_or(0)
-                    }
-                    _ => 0,
-                };
-                let read = result
-                    .trajectory
-                    .read_frame(frame)
-                    .map_err(|e| e.to_string())?;
-                Ok(Molecule {
-                    name: name.to_owned(),
-                    topology: result.topology,
-                    trajectory: result.trajectory,
-                    energies: result.energies,
-                    section: (!result.sections.is_empty()).then_some(0),
-                    sections: result.sections,
-                    frame,
-                    positions: read.positions,
-                    comment: read.comment,
-                    mode: None,
-                })
-            });
+        self.show(name, molviz_io::open(file));
+    }
+
+    fn show(&mut self, name: &str, result: Result<CalcResult, molviz_io::ParseError>) {
+        let result = result.map_err(|e| e.to_string()).and_then(|mut result| {
+            // An optimization is shown at its result, a trajectory from its start.
+            let frame = match result.sections.first() {
+                Some(Section::Frames(set)) if set.kind != FrameSetKind::Trajectory => {
+                    set.frames.last().copied().unwrap_or(0)
+                }
+                _ => 0,
+            };
+            let read = result
+                .trajectory
+                .read_frame(frame)
+                .map_err(|e| e.to_string())?;
+            let type_map = TypeMap::guess(&result.type_table);
+            Ok(Molecule {
+                name: name.to_owned(),
+                bonds_from_file: !result.topology.bonds.is_empty(),
+                topology: result.topology,
+                trajectory: result.trajectory,
+                energies: result.energies,
+                section: (!result.sections.is_empty()).then_some(0),
+                sections: result.sections,
+                frame,
+                positions: read.positions,
+                comment: read.comment,
+                cell: read.cell,
+                mode: None,
+                clock: result.clock,
+                series: result.series,
+                type_table: result.type_table,
+                type_map,
+            })
+        });
         match result {
             Ok(molecule) => {
                 self.molecule = Some(molecule);
@@ -285,6 +323,7 @@ impl Viewer {
                 molecule.frame = index;
                 molecule.positions = frame.positions;
                 molecule.comment = frame.comment;
+                molecule.cell = frame.cell;
                 if molecule.mode.take().is_some() {
                     self.vibration_stale = true;
                 }
@@ -460,6 +499,16 @@ impl Viewer {
             background: self.style.background().unwrap_or(background),
             displacement: self.displacement(time),
             arrow_length: (showing_mode && self.show_arrows).then_some(ARROW_LENGTH),
+            // A bond across the cell joins an atom to a wrapped neighbour; no bond is this long.
+            max_bond_length: self.cell().map(|cell| {
+                let length = |v: [f32; 3]| Vec3::from(v).length();
+                let shortest = cell
+                    .vectors
+                    .map(length)
+                    .into_iter()
+                    .fold(f32::INFINITY, f32::min);
+                (0.5 * shortest).min(MAX_PERIODIC_BOND)
+            }),
         }
     }
 
@@ -471,6 +520,71 @@ impl Viewer {
         if style != self.style {
             self.style = style;
             self.stale = Stale::Scene;
+        }
+    }
+
+    /// Quantities the simulation logged, as from log.lammps.
+    pub fn series(&self) -> &[Series] {
+        self.molecule.as_ref().map_or(&[], |m| m.series.as_slice())
+    }
+
+    /// Where the frame shown is on an axis of the series, if the trajectory says.
+    pub fn frame_at(&self, axis: SeriesAxis) -> Option<f64> {
+        let molecule = self.molecule.as_ref()?;
+        clock_value(&molecule.clock, axis, molecule.frame)
+    }
+
+    /// The frame of `frames` nearest to `value` on an axis of the series.
+    pub fn frame_near(&self, axis: SeriesAxis, value: f64, frames: &[usize]) -> Option<usize> {
+        let molecule = self.molecule.as_ref()?;
+        frames
+            .iter()
+            .filter_map(|&f| Some((f, clock_value(&molecule.clock, axis, f)?)))
+            .min_by(|a, b| (a.1 - value).abs().total_cmp(&(b.1 - value).abs()))
+            .map(|(f, _)| f)
+    }
+
+    /// The periodic cell of the frame shown.
+    pub fn cell(&self) -> Option<Cell> {
+        self.molecule.as_ref()?.cell
+    }
+
+    /// The numeric atom types with how many atoms have each and what the files say about them.
+    pub fn atom_types(&self) -> Vec<(u32, usize, TypeInfo)> {
+        let Some(molecule) = &self.molecule else {
+            return Vec::new();
+        };
+        let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+        for &atom_type in &molecule.topology.types {
+            *counts.entry(atom_type).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .map(|(t, n)| {
+                (
+                    t,
+                    n,
+                    molecule.type_table.get(&t).cloned().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn type_map(&self) -> Option<&TypeMap> {
+        Some(&self.molecule.as_ref()?.type_map)
+    }
+
+    /// Gives every atom of a type an element. Without bonds of the file's own, bonds are found
+    /// again, since they depend on the elements.
+    pub fn set_type_element(&mut self, atom_type: u32, element: Element) {
+        let Some(molecule) = &mut self.molecule else {
+            return;
+        };
+        molecule.type_map.0.insert(atom_type, element);
+        molecule.type_map.apply(&mut molecule.topology);
+        self.stale = Stale::Scene;
+        if !molecule.bonds_from_file {
+            self.rebond();
         }
     }
 
@@ -570,6 +684,14 @@ impl Viewer {
     }
 }
 
+/// The step or time of a frame.
+fn clock_value(clock: &FrameClock, axis: SeriesAxis, frame: usize) -> Option<f64> {
+    match axis {
+        SeriesAxis::Step => clock.steps.as_ref()?.get(frame).map(|&s| s as f64),
+        SeriesAxis::Time => clock.times.as_ref()?.get(frame).copied(),
+    }
+}
+
 /// The section of frames that has `frame`, preferring an optimization to the summary of a scan.
 fn frames_section_of(sections: &[Section], frame: usize) -> Option<usize> {
     let has = |kind_ok: fn(FrameSetKind) -> bool| {
@@ -581,8 +703,21 @@ fn frames_section_of(sections: &[Section], frame: usize) -> Option<usize> {
     has(|kind| kind != FrameSetKind::Scan).or_else(|| has(|_| true))
 }
 
+/// The radius of an atom with a type but no element, as that of carbon.
+fn untyped_radius(style: AtomStyle) -> f32 {
+    let carbon = Element(6);
+    match style {
+        AtomStyle::BallAndStick => 0.1 + 0.3 * carbon.covalent_radius(),
+        AtomStyle::Spacefill => carbon.vdw_radius(),
+        AtomStyle::Sticks => BOND_RADIUS,
+        AtomStyle::GaussView => 0.2 + 0.25 * carbon.covalent_radius(),
+    }
+}
+
 fn style_atoms(style: AtomStyle, topology: &Topology) -> (Vec<f32>, Vec<[u8; 4]>, &[[u32; 2]]) {
     let elements = &topology.elements;
+    // Whether the atoms have numeric types, as from LAMMPS.
+    let typed = topology.types.len() == elements.len() && !topology.types.is_empty();
     let radii = elements
         .iter()
         .map(|element| match style {
@@ -591,12 +726,24 @@ fn style_atoms(style: AtomStyle, topology: &Topology) -> (Vec<f32>, Vec<[u8; 4]>
             AtomStyle::Sticks => BOND_RADIUS,
             AtomStyle::GaussView => 0.2 + 0.25 * element.covalent_radius(),
         })
+        // Dummies and extra points are no atoms: keep them small. An atom with a type but no
+        // element yet is a real one, drawn as carbon is.
+        .enumerate()
+        .map(|(i, radius)| match (elements[i], typed) {
+            (Element::UNKNOWN, true) => untyped_radius(style),
+            (Element::UNKNOWN, false) => radius.min(UNKNOWN_RADIUS),
+            _ => radius,
+        })
         .collect();
     let colors = elements
         .iter()
-        .map(|&element| {
-            let [r, g, b] = match style {
-                AtomStyle::GaussView => gaussview_color(element),
+        .enumerate()
+        .map(|(i, &element)| {
+            let [r, g, b] = match (style, element, typed) {
+                (_, Element::UNKNOWN, true) => {
+                    TYPE_COLORS[topology.types[i] as usize % TYPE_COLORS.len()]
+                }
+                (AtomStyle::GaussView, _, _) => gaussview_color(element),
                 _ => element.color(),
             };
             [r, g, b, 255]
@@ -698,10 +845,7 @@ mod tests {
 
     #[test]
     fn spacefill_has_no_bonds_and_larger_atoms() {
-        let topology = Topology {
-            elements: vec![Element(6), Element(1)],
-            bonds: vec![[0, 1]],
-        };
+        let topology = Topology::new(vec![Element(6), Element(1)], vec![[0, 1]]);
         let (ball, _, bonds) = style_atoms(AtomStyle::BallAndStick, &topology);
         assert_eq!(bonds, [[0, 1]]);
         let (fill, _, bonds) = style_atoms(AtomStyle::Spacefill, &topology);
@@ -826,6 +970,26 @@ mod tests {
         viewer.set_auto_rebond(true);
         viewer.set_frame(0);
         assert_eq!(viewer.num_bonds(), 0);
+    }
+
+    #[test]
+    fn types_get_elements_and_bonds_follow() {
+        let dump = "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\nITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\n\
+                    ITEM: ATOMS id type x y z\n1 1 0 0 0\n2 2 1.1 0 0\nITEM: TIMESTEP\n100\n\
+                    ITEM: NUMBER OF ATOMS\n2\nITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\n\
+                    ITEM: ATOMS id type x y z\n1 1 0 0 0\n2 2 1.2 0 0\n";
+        let mut viewer = viewer(Box::leak(dump.to_owned().into_boxed_str()));
+        assert_eq!(viewer.elements(), [Element::UNKNOWN; 2]);
+        assert_eq!(viewer.num_bonds(), 0);
+        assert_eq!(viewer.atom_types().len(), 2);
+        assert_eq!(viewer.cell().unwrap().vectors[0][0], 9.0);
+        viewer.set_type_element(1, Element(6));
+        viewer.set_type_element(2, Element(8));
+        assert_eq!(viewer.elements(), [Element(6), Element(8)]);
+        assert_eq!(viewer.num_bonds(), 1);
+        assert_eq!(viewer.frame_at(SeriesAxis::Step), Some(0.0));
+        assert_eq!(viewer.frame_near(SeriesAxis::Step, 80.0, &[0, 1]), Some(1));
+        assert_eq!(viewer.frame_at(SeriesAxis::Time), None);
     }
 
     #[test]

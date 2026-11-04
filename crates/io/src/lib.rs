@@ -1,15 +1,23 @@
 //! File format detection and parsers.
 
+mod cell;
+mod dataset;
+mod dcd;
 mod gaussian;
+mod lammps;
+mod openmm;
 mod orca;
+mod pdb;
 mod steps;
 mod text;
 mod xyz;
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, SeekFrom};
 
-use molviz_core::CalcResult;
+use molviz_core::{CalcResult, Series};
 use molviz_vfs::ReadSeek;
+
+pub use dataset::open_with_neighbors;
 
 /// How many leading bytes format detection looks at.
 const HEAD_SIZE: u64 = 8192;
@@ -23,6 +31,22 @@ pub enum Format {
     /// The console output of xtb or CREST, which has no coordinates.
     XtbLog,
     CrestLog,
+    Pdb,
+    /// Coordinates only; the atoms come from a file next to it.
+    Dcd,
+    LammpsData,
+    LammpsDump,
+    /// Thermodynamic output: series, no coordinates.
+    LammpsLog,
+    /// The reporter output of OpenMM: series, no coordinates.
+    OpenMmCsv,
+}
+
+impl Format {
+    /// Whether the format has only logged quantities, to plot with a trajectory.
+    pub fn is_series(self) -> bool {
+        matches!(self, Self::LammpsLog | Self::OpenMmCsv)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -30,11 +54,11 @@ pub enum ParseError {
     #[error("could not read the file: {0}")]
     Io(#[from] io::Error),
     #[error(
-        "the file format is not recognised; supported are xyz (also from xtb and CREST) and \
-         ORCA and Gaussian output"
+        "the file format is not recognised; supported are xyz (also from xtb and CREST), ORCA \
+         and Gaussian output, PDB, DCD, and LAMMPS data and dump files"
     )]
     UnknownFormat,
-    #[error("this is the console output of {program}, which has no coordinates; open {instead}")]
+    #[error("this is the {program} output, which has no coordinates; open {instead}")]
     NoCoordinates {
         program: &'static str,
         instead: &'static str,
@@ -47,42 +71,88 @@ pub enum ParseError {
 
 /// Determines the format from the first bytes of a file, whatever its name.
 pub fn detect_format(head: &[u8]) -> Option<Format> {
+    if dcd::looks_like_dcd(head) {
+        return Some(Format::Dcd);
+    }
     let text = String::from_utf8_lossy(head);
     // ORCA and CREST print the banners of programs they call, so look for them first.
-    if orca::looks_like_orca(&text) {
-        Some(Format::Orca)
+    let format = if orca::looks_like_orca(&text) {
+        Format::Orca
     } else if gaussian::looks_like_gaussian(&text) {
-        Some(Format::Gaussian)
+        Format::Gaussian
     } else if text.contains("C R E S T") {
-        Some(Format::CrestLog)
+        Format::CrestLog
     } else if text.contains("x T B") {
-        Some(Format::XtbLog)
+        Format::XtbLog
+    } else if lammps::looks_like_dump(&text) {
+        Format::LammpsDump
+    } else if lammps::looks_like_log(&text) {
+        Format::LammpsLog
+    } else if openmm::looks_like_csv(&text) {
+        Format::OpenMmCsv
+    } else if lammps::looks_like_data(&text) {
+        Format::LammpsData
+    } else if pdb::looks_like_pdb(&text) {
+        Format::Pdb
     } else if xyz::looks_like_xyz(head) {
-        Some(Format::Xyz)
+        Format::Xyz
     } else {
-        None
+        return None;
+    };
+    Some(format)
+}
+
+/// The format of a file, from its first bytes.
+pub fn detect_file_format(file: &mut dyn ReadSeek) -> Result<Option<Format>, ParseError> {
+    let mut head = Vec::new();
+    file.seek(SeekFrom::Start(0))?;
+    file.take(HEAD_SIZE).read_to_end(&mut head)?;
+    file.seek(SeekFrom::Start(0))?;
+    Ok(detect_format(&head))
+}
+
+/// Detects the format of a file and reads it. Frames of trajectories are read later, on demand.
+pub fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
+    match detect_file_format(file.as_mut())? {
+        Some(format) => open_as(format, file),
+        None => Err(ParseError::UnknownFormat),
     }
 }
 
-/// Detects the format of a file and reads it. Frames of xyz files are read later, on demand.
-pub fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
-    let mut head = Vec::new();
-    file.seek(SeekFrom::Start(0))?;
-    file.as_mut().take(HEAD_SIZE).read_to_end(&mut head)?;
-    file.seek(SeekFrom::Start(0))?;
-    match detect_format(&head) {
-        Some(Format::Xyz) => xyz::open(file),
-        Some(Format::Orca) => orca::open(file),
-        Some(Format::Gaussian) => gaussian::open(file),
-        Some(Format::XtbLog) => Err(ParseError::NoCoordinates {
-            program: "xtb",
+fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
+    match format {
+        Format::Xyz => xyz::open(file),
+        Format::Orca => orca::open(file),
+        Format::Gaussian => gaussian::open(file),
+        Format::Pdb => pdb::open(file),
+        Format::Dcd => dcd::open(file),
+        Format::LammpsData => lammps::open_data(file),
+        Format::LammpsDump => lammps::open_dump(file),
+        Format::XtbLog => Err(ParseError::NoCoordinates {
+            program: "console xtb",
             instead: "xtbopt.xyz, xtbopt.log, xtb.trj or g98.out",
         }),
-        Some(Format::CrestLog) => Err(ParseError::NoCoordinates {
-            program: "CREST",
+        Format::CrestLog => Err(ParseError::NoCoordinates {
+            program: "console CREST",
             instead: "crest_conformers.xyz or crest_best.xyz",
         }),
-        None => Err(ParseError::UnknownFormat),
+        Format::LammpsLog => Err(ParseError::NoCoordinates {
+            program: "LAMMPS thermo",
+            instead: "the dump or data file next to it",
+        }),
+        Format::OpenMmCsv => Err(ParseError::NoCoordinates {
+            program: "OpenMM reporter",
+            instead: "the trajectory (DCD or PDB) next to it",
+        }),
+    }
+}
+
+/// The logged quantities of log.lammps or an OpenMM CSV; nothing for other formats.
+pub fn read_series(mut file: Box<dyn ReadSeek>) -> Result<Vec<Series>, ParseError> {
+    match detect_file_format(file.as_mut())? {
+        Some(Format::LammpsLog) => lammps::read_log(file),
+        Some(Format::OpenMmCsv) => openmm::read_csv(file),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -92,7 +162,7 @@ mod tests {
 
     #[test]
     fn formats_by_content() {
-        let cases: [(&str, Option<Format>); 6] = [
+        let cases: [(&str, Option<Format>); 11] = [
             ("\n   * O   R   C   A *\n", Some(Format::Orca)),
             (
                 " Entering Gaussian System, Link 0=g16\n",
@@ -107,6 +177,17 @@ mod tests {
                 Some(Format::CrestLog),
             ),
             ("1\n\nH 0 0 0\n", Some(Format::Xyz)),
+            (
+                "HETATM    1  O   HOH A   1       0.000   0.000   0.117  1.00  0.00           O\n",
+                Some(Format::Pdb),
+            ),
+            ("ITEM: TIMESTEP\n0\n", Some(Format::LammpsDump)),
+            ("LAMMPS (2 Aug 2023)\n", Some(Format::LammpsLog)),
+            ("#\"Step\",\"Temperature (K)\"\n", Some(Format::OpenMmCsv)),
+            (
+                "# data\n\n3 atoms\n2 atom types\n\n0 1 xlo xhi\n",
+                Some(Format::LammpsData),
+            ),
             ("%PDF-1.7\n", None),
         ];
         for (head, format) in cases {

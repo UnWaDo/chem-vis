@@ -341,6 +341,30 @@ fn vibration_moves_atoms_on_the_gpu_and_arrows_show_the_mode() {
 }
 
 #[test]
+fn bonds_longer_than_the_limit_are_hidden() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = SceneRenderer::new(&gpu.adapter, &gpu.device);
+    renderer.set_scene(
+        &gpu.device,
+        SceneData {
+            positions: &[[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+            radii: &[0.3, 0.3],
+            colors: &[[255, 0, 0, 255], [0, 0, 255, 255]],
+            bonds: &[[0, 1]],
+            bond_radius: 0.3,
+        },
+    );
+    let camera = camera(2.5);
+    let (cx, cy) = (SIZE.0 / 2, SIZE.1 / 2);
+    let mut options = RenderOptions::new(BACKGROUND);
+    renderer.render(&gpu.device, &gpu.queue, &camera, SIZE, &options);
+    assert!(!is_background(at(&pixels(&gpu, &renderer), cx, cy)));
+    options.max_bond_length = Some(3.0);
+    renderer.render(&gpu.device, &gpu.queue, &camera, SIZE, &options);
+    assert!(is_background(at(&pixels(&gpu, &renderer), cx, cy)));
+}
+
+#[test]
 fn resizing_replaces_the_target() {
     let Some(gpu) = gpu() else { return };
     let mut renderer = SceneRenderer::new(&gpu.adapter, &gpu.device);

@@ -17,8 +17,40 @@ pub struct Entry {
 }
 
 pub trait Vfs: Send + Sync {
+    /// Every file, in all folders.
     fn list(&self) -> io::Result<Vec<Entry>>;
     fn open(&self, path: &str) -> io::Result<Box<dyn ReadSeek>>;
+
+    /// The files directly in `folder` ("" for the root), without going into subfolders.
+    fn list_folder(&self, folder: &str) -> io::Result<Vec<Entry>> {
+        let folder = folder.trim_end_matches('/');
+        Ok(self
+            .list()?
+            .into_iter()
+            .filter(|entry| parent(&entry.path) == folder)
+            .collect())
+    }
+}
+
+/// The folder of a path within a source, "" at the root.
+pub fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Rejects paths that would leave the source root.
+fn check(path: &str) -> io::Result<&Path> {
+    let relative = Path::new(path);
+    if relative
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        Ok(relative)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path escapes the source root: {path}"),
+        ))
+    }
 }
 
 /// A folder on the local file system.
@@ -59,17 +91,35 @@ impl Vfs for LocalDir {
     }
 
     fn open(&self, path: &str) -> io::Result<Box<dyn ReadSeek>> {
-        let relative = Path::new(path);
-        if !relative
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("path escapes the source root: {path}"),
-            ));
+        Ok(Box::new(File::open(self.root.join(check(path)?))?))
+    }
+
+    fn list_folder(&self, folder: &str) -> io::Result<Vec<Entry>> {
+        let folder = folder.trim_end_matches('/');
+        let directory = if folder.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(check(folder)?)
+        };
+        let prefix = if folder.is_empty() {
+            String::new()
+        } else {
+            format!("{folder}/")
+        };
+        let mut entries = Vec::new();
+        for item in std::fs::read_dir(directory)? {
+            let item = item?;
+            let metadata = item.metadata()?;
+            if metadata.is_file() {
+                entries.push(Entry {
+                    path: format!("{prefix}{}", item.file_name().to_string_lossy()),
+                    size: metadata.len(),
+                    modified: metadata.modified().ok(),
+                });
+            }
         }
-        Ok(Box::new(File::open(self.root.join(relative))?))
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
     }
 }
 
@@ -104,6 +154,30 @@ mod tests {
         let mut rest = String::new();
         file.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "llo");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lists_one_folder() {
+        let dir = temp_dir("folder");
+        let source = LocalDir::new(&dir);
+        let root: Vec<_> = source
+            .list_folder("")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(root, ["a.xyz"]);
+        let sub: Vec<_> = source
+            .list_folder("sub")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(sub, ["sub/b.out"]);
+        assert_eq!(parent("sub/b.out"), "sub");
+        assert_eq!(parent("a.xyz"), "");
+        assert!(source.list_folder("..").is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

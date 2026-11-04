@@ -49,7 +49,7 @@ pub(crate) fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError
     let (elements, frame) = source.parse_span(first)?;
     let bonds = detect_bonds(&elements, &frame.positions);
     Ok(
-        CalcResult::new(Topology { elements, bonds }, Box::new(source))
+        CalcResult::new(Topology::new(elements, bonds), Box::new(source))
             .with_energies(index.energies),
     )
 }
@@ -158,7 +158,14 @@ impl XyzSource {
             elements.push(element);
             positions.push(position);
         }
-        Ok((elements, Frame { positions, comment }))
+        Ok((
+            elements,
+            Frame {
+                positions,
+                comment,
+                cell: None,
+            },
+        ))
     }
 }
 

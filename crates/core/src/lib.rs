@@ -3,13 +3,15 @@
 mod bonds;
 mod element;
 mod model;
+mod typemap;
 
 pub use bonds::detect_bonds;
 pub use element::Element;
 pub use model::{
-    CalcResult, Frame, FrameSet, FrameSetKind, InMemoryTrajectory, Mode, Section, SourceError,
-    Topology, TrajectorySource, Vibrations,
+    CalcResult, Cell, Frame, FrameClock, FrameSet, FrameSetKind, InMemoryTrajectory, Mode, Section,
+    Series, SeriesAxis, SourceError, Topology, TrajectorySource, Vibrations,
 };
+pub use typemap::{TypeInfo, TypeMap};
 
 /// Hartree to kcal/mol.
 pub const KCAL_PER_HARTREE: f64 = 627.509_474;

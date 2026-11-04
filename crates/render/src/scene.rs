@@ -42,6 +42,8 @@ pub struct RenderOptions {
     pub displacement: f32,
     /// The length of the arrow of the atom that moves most, in angstroms; `None` hides arrows.
     pub arrow_length: Option<f32>,
+    /// Bonds longer than this, in angstroms, are not drawn.
+    pub max_bond_length: Option<f32>,
 }
 
 impl RenderOptions {
@@ -50,6 +52,7 @@ impl RenderOptions {
             background,
             displacement: 0.0,
             arrow_length: None,
+            max_bond_length: None,
         }
     }
 }
@@ -80,7 +83,8 @@ struct Uniforms {
     projection: [[f32; 4]; 4],
     bond_radius: f32,
     displacement: f32,
-    _padding: [f32; 2],
+    max_bond_length: f32,
+    _padding: f32,
     arrow: [f32; 4],
     arrow_color: [f32; 4],
 }
@@ -464,7 +468,8 @@ impl SceneRenderer {
                 projection: mat4_to_array(camera.projection(aspect)),
                 bond_radius: self.bond_radius,
                 displacement: options.displacement,
-                _padding: [0.0; 2],
+                max_bond_length: options.max_bond_length.unwrap_or(0.0),
+                _padding: 0.0,
                 arrow: arrow_shape(options.arrow_length.unwrap_or(0.0)),
                 arrow_color: ARROW_COLOR,
             }),

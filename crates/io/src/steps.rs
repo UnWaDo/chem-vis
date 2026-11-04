@@ -39,10 +39,7 @@ impl Steps {
             return None;
         }
         let index = self.frames.len();
-        self.frames.push(Frame {
-            positions,
-            comment: String::new(),
-        });
+        self.frames.push(Frame::new(positions));
         self.energies.push(f64::NAN);
         let section = match self.open {
             Some(section) => section,
@@ -181,10 +178,7 @@ impl Steps {
         });
 
         let mut result = CalcResult::new(
-            Topology {
-                elements: self.elements,
-                bonds,
-            },
+            Topology::new(self.elements, bonds),
             Box::new(InMemoryTrajectory::new(self.frames)),
         )
         .with_energies(self.energies);

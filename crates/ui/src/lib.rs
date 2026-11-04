@@ -12,7 +12,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::{self, WgpuConfiguration, WgpuSetup};
 use glam::Vec3;
 use molviz_app::{AtomStyle, Labels, Viewer};
-use molviz_core::{KCAL_PER_HARTREE, Section};
+use molviz_core::{Element, KCAL_PER_HARTREE, Section};
 use molviz_render::{OrbitCamera, SceneRenderer};
 
 pub use inbox::{Inbox, Incoming};
@@ -106,6 +106,10 @@ pub struct MolvizApp {
     drawer: bool,
     /// The window with the IR spectrum of the modes looked at.
     spectrum: bool,
+    /// The window with the elements of numeric atom types.
+    atom_types: bool,
+    /// Which of the logged quantities the plot shows.
+    series_choice: usize,
 }
 
 impl MolvizApp {
@@ -147,6 +151,8 @@ impl MolvizApp {
             side_panel: true,
             drawer: false,
             spectrum: false,
+            atom_types: false,
+            series_choice: 0,
         })
     }
 
@@ -240,6 +246,10 @@ impl MolvizApp {
                 ui.close();
             }
         }
+        if self.viewer.cell().is_some() {
+            ui.separator();
+            ui.checkbox(&mut self.viewer.show_cell, "Cell");
+        }
     }
 
     fn tools_menu(&mut self, ui: &mut egui::Ui) {
@@ -264,6 +274,14 @@ impl MolvizApp {
             .checkbox(&mut self.spectrum, "IR spectrum")
             .on_hover_text("Of the set of frequencies looked at")
             .changed()
+        {
+            ui.close();
+        }
+        if !self.viewer.atom_types().is_empty()
+            && ui
+                .checkbox(&mut self.atom_types, "Atom types")
+                .on_hover_text("The element of each numeric type")
+                .changed()
         {
             ui.close();
         }
@@ -458,6 +476,40 @@ impl MolvizApp {
         }
     }
 
+    /// What the simulation logged, as temperature or energy, one quantity at a time; a click
+    /// shows the frame nearest to that step or time.
+    fn series_plot(&mut self, ui: &mut egui::Ui, frames: &[usize], height: f32) {
+        let names: Vec<String> = self
+            .viewer
+            .series()
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        self.series_choice = self.series_choice.min(names.len() - 1);
+        if names.len() > 1 {
+            let choice = &mut self.series_choice;
+            centered(ui, "series", |ui| {
+                egui::ComboBox::from_id_salt("series")
+                    .selected_text(names[*choice].as_str())
+                    .show_ui(ui, |ui| {
+                        for (index, name) in names.iter().enumerate() {
+                            ui.selectable_value(choice, index, name);
+                        }
+                    });
+            });
+        }
+        let series = &self.viewer.series()[self.series_choice];
+        let axis = series.axis;
+        let current = self.viewer.frame_at(axis);
+        let picked = widgets::series_plot(ui, series, current, height);
+        if let Some(value) = picked
+            && let Some(frame) = self.viewer.frame_near(axis, value, frames)
+        {
+            self.viewer.set_frame(frame);
+            self.player.playing = false;
+        }
+    }
+
     /// The energy plot and the slider over the frames in view.
     fn player(&mut self, ui: &mut egui::Ui) {
         let Some(set) = self.viewer.frames_in_view() else {
@@ -483,11 +535,14 @@ impl MolvizApp {
             .viewer
             .energies()
             .map(|all| frames.iter().map(|&f| all[f]).collect());
-        if let Some(energies) = energies.filter(|e| e.iter().any(|v| v.is_finite()))
-            && let Some(picked) = energy_plot(ui, &energies, position, height)
-        {
-            self.viewer.set_frame(frames[picked]);
-            self.player.playing = false;
+        let energies = energies.filter(|e| e.iter().any(|v| v.is_finite()));
+        if let Some(energies) = &energies {
+            if let Some(picked) = energy_plot(ui, energies, position, height) {
+                self.viewer.set_frame(frames[picked]);
+                self.player.playing = false;
+            }
+        } else if !self.viewer.series().is_empty() {
+            self.series_plot(ui, &frames, height);
         }
 
         // Wide enough to pick any frame, not so wide that the row stops looking like one.
@@ -556,7 +611,115 @@ impl MolvizApp {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter().image(id, rect, uv, Color32::WHITE);
         }
+        if self.viewer.show_cell {
+            self.draw_cell(ui, rect, options.background);
+        }
         self.draw_labels(ui, rect, time, options.background);
+    }
+
+    /// The twelve edges of the periodic cell, over the scene.
+    fn draw_cell(&self, ui: &egui::Ui, rect: Rect, background: [u8; 3]) {
+        let Some(cell) = self.viewer.cell() else {
+            return;
+        };
+        let light = background.iter().map(|&c| u32::from(c)).sum::<u32>() > 3 * 128;
+        let color = if light {
+            Color32::from_gray(90)
+        } else {
+            Color32::from_gray(170)
+        };
+        let origin = Vec3::from(cell.origin);
+        let [a, b, c] = cell.vectors.map(Vec3::from);
+        let corner = |i: u8| {
+            origin
+                + a * f32::from(i & 1)
+                + b * f32::from((i >> 1) & 1)
+                + c * f32::from((i >> 2) & 1)
+        };
+        let painter = ui.painter_at(rect);
+        let camera = &self.viewer.camera;
+        // Corners that differ in one bit share an edge.
+        for i in 0..8u8 {
+            for bit in [1u8, 2, 4] {
+                let j = i | bit;
+                if j == i {
+                    continue;
+                }
+                if let (Some(p), Some(q)) = (
+                    screen_point_unclipped(camera, corner(i), rect),
+                    screen_point_unclipped(camera, corner(j), rect),
+                ) {
+                    painter.line_segment([p, q], egui::Stroke::new(1.0, color));
+                }
+            }
+        }
+    }
+
+    /// Elements for the numeric atom types of the file, as LAMMPS writes them.
+    fn atom_types_window(&mut self, ui: &egui::Ui) {
+        if !self.atom_types {
+            return;
+        }
+        let types = self.viewer.atom_types();
+        if types.is_empty() {
+            self.atom_types = false;
+            return;
+        }
+        let context = ui.ctx().clone();
+        let content = context.content_rect();
+        let mut open = true;
+        let mut chosen = None;
+        let map = self.viewer.type_map().cloned().unwrap_or_default();
+        egui::Window::new("Atom types")
+            .open(&mut open)
+            .default_pos(content.left_top() + vec2(12.0, 60.0))
+            .default_width(360.0)
+            .constrain_to(content)
+            .show(&context, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(content.height() * 0.6)
+                    .show(ui, |ui| {
+                        egui::Grid::new("types").striped(true).show(ui, |ui| {
+                            ui.strong("Type");
+                            ui.strong("Atoms");
+                            ui.strong("Mass");
+                            ui.strong("Element");
+                            ui.end_row();
+                            for (atom_type, count, info) in &types {
+                                ui.label(atom_type.to_string());
+                                ui.label(count.to_string());
+                                let mass =
+                                    info.mass.map_or("—".to_owned(), |m| format!("{m:.3}"));
+                                match &info.label {
+                                    Some(label) => ui.label(format!("{mass} ({label})")),
+                                    None => ui.label(mass),
+                                };
+                                let mut element = map.get(*atom_type);
+                                egui::ComboBox::from_id_salt(("type", *atom_type))
+                                    .selected_text(element.symbol())
+                                    .height(300.0)
+                                    .show_ui(ui, |ui| {
+                                        for z in 0..=96u8 {
+                                            let option = Element(z);
+                                            ui.selectable_value(
+                                                &mut element,
+                                                option,
+                                                option.symbol(),
+                                            );
+                                        }
+                                    });
+                                if element != map.get(*atom_type) {
+                                    chosen = Some((*atom_type, element));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+            });
+        self.atom_types = open;
+        if let Some((atom_type, element)) = chosen {
+            self.viewer.set_type_element(atom_type, element);
+        }
     }
 
     fn draw_labels(&self, ui: &egui::Ui, rect: Rect, time: f64, background: [u8; 3]) {
@@ -706,6 +869,20 @@ fn screen_point(camera: &OrbitCamera, point: Vec3, rect: Rect) -> Option<egui::P
     ))
 }
 
+/// Where a point is on screen, even outside the viewport; `None` behind the camera. Lines between
+/// such points are clipped by the painter.
+fn screen_point_unclipped(camera: &OrbitCamera, point: Vec3, rect: Rect) -> Option<egui::Pos2> {
+    let aspect = rect.width() / rect.height();
+    let clip = camera.projection(aspect) * camera.view() * point.extend(1.0);
+    (clip.w > 0.0).then(|| {
+        let (x, y) = (clip.x / clip.w, clip.y / clip.w);
+        pos2(
+            rect.left() + (x + 1.0) / 2.0 * rect.width(),
+            rect.top() + (1.0 - y) / 2.0 * rect.height(),
+        )
+    })
+}
+
 /// Arrows rotate, Ctrl and arrows move, + and − zoom, while the keys are held. Not while a widget
 /// has the focus: then the arrows are its own. Returns whether the camera moved.
 fn move_by_keys(ui: &egui::Ui, camera: &mut OrbitCamera, height: f32) -> bool {
@@ -824,6 +1001,7 @@ impl MolvizApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
         self.spectrum_window(ui);
+        self.atom_types_window(ui);
         if access == SectionsAccess::Drawer {
             self.drawer(ui);
         }

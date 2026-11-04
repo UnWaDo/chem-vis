@@ -1,12 +1,31 @@
-use crate::Element;
+use std::collections::BTreeMap;
+
+use crate::{Element, TypeInfo};
 
 pub type SourceError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Everything about a system that does not change between frames.
+/// Everything about a system that does not change between frames. The lists other than
+/// `elements` are empty when the file has nothing for them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Topology {
     pub elements: Vec<Element>,
     pub bonds: Vec<[u32; 2]>,
+    /// As the file names them, such as "CA" in a PDB file.
+    pub names: Vec<String>,
+    /// Numeric atom types of force-field codes such as LAMMPS; see [`crate::TypeMap`].
+    pub types: Vec<u32>,
+    /// Partial charges, in elementary charges.
+    pub charges: Vec<f32>,
+}
+
+impl Topology {
+    pub fn new(elements: Vec<Element>, bonds: Vec<[u32; 2]>) -> Self {
+        Self {
+            elements,
+            bonds,
+            ..Default::default()
+        }
+    }
 }
 
 /// Coordinates of one frame, in angstroms.
@@ -14,6 +33,52 @@ pub struct Topology {
 pub struct Frame {
     pub positions: Vec<[f32; 3]>,
     pub comment: String,
+    pub cell: Option<Cell>,
+}
+
+/// A periodic cell: the corner it starts from and its three edge vectors, in angstroms.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Cell {
+    pub origin: [f32; 3],
+    pub vectors: [[f32; 3]; 3],
+}
+
+impl Frame {
+    pub fn new(positions: Vec<[f32; 3]>) -> Self {
+        Self {
+            positions,
+            ..Default::default()
+        }
+    }
+}
+
+/// Where the frames of a trajectory are in a simulation, to line them up with what the program
+/// logged about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FrameClock {
+    /// The integration step of each frame.
+    pub steps: Option<Vec<u64>>,
+    /// The time of each frame, in picoseconds.
+    pub times: Option<Vec<f64>>,
+}
+
+/// What a series is plotted against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeriesAxis {
+    Step,
+    /// Picoseconds.
+    Time,
+}
+
+/// A quantity logged during a simulation, such as the temperature, against steps or time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Series {
+    pub name: String,
+    /// As the program gives it, or empty.
+    pub unit: String,
+    pub axis: SeriesAxis,
+    pub x: Vec<f64>,
+    pub y: Vec<f64>,
 }
 
 /// A lazily read sequence of frames sharing one topology.
@@ -31,6 +96,11 @@ pub struct CalcResult {
     pub energies: Option<Vec<f64>>,
     /// What the file holds, in the order it comes: optimizations, sets of frequencies and so on.
     pub sections: Vec<Section>,
+    pub clock: FrameClock,
+    /// Quantities logged alongside, as from log.lammps or the CSV of OpenMM.
+    pub series: Vec<Series>,
+    /// What the files say about the numeric atom types, for choosing their elements.
+    pub type_table: BTreeMap<u32, TypeInfo>,
 }
 
 impl CalcResult {
@@ -50,6 +120,9 @@ impl CalcResult {
             trajectory,
             energies: None,
             sections,
+            clock: FrameClock::default(),
+            series: Vec::new(),
+            type_table: BTreeMap::new(),
         }
     }
 

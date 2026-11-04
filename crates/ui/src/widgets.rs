@@ -263,6 +263,77 @@ pub fn ir_spectrum(
     nearest(click.x).map(|(_, index, _, _)| index)
 }
 
+/// A logged quantity against steps or time, with a marker where the frame shown is. Returns the
+/// value on the axis that was clicked or dragged to.
+pub fn series_plot(
+    ui: &mut egui::Ui,
+    series: &molviz_core::Series,
+    current: Option<f64>,
+    height: f32,
+) -> Option<f64> {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
+    let points: Vec<(f64, f64)> = series
+        .x
+        .iter()
+        .zip(&series.y)
+        .map(|(&x, &y)| (x, y))
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect();
+    let &(first, _) = points.first()?;
+    let last = points.last().map_or(first, |p| p.0);
+    let (low, high) = points
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| {
+            (l.min(p.1), h.max(p.1))
+        });
+    let plot = rect.shrink2(vec2(8.0, 12.0));
+    let span_x = (last - first).max(1e-12);
+    let span_y = (high - low).max(1e-12);
+    let x = |value: f64| plot.left() + plot.width() * ((value - first) / span_x) as f32;
+    let y = |value: f64| plot.bottom() - plot.height() * ((value - low) / span_y) as f32;
+    // A point a pixel at most, so that long runs draw fast.
+    let step = (points.len() / plot.width().max(1.0) as usize).max(1);
+    let line: Vec<_> = points
+        .iter()
+        .step_by(step)
+        .map(|&(px, py)| pos2(x(px), y(py)))
+        .collect();
+    painter.line(line, Stroke::new(1.5, PLOT_COLOR));
+    if let Some(current) = current.filter(|c| (first..=last).contains(c)) {
+        let at = x(current);
+        painter.line_segment(
+            [pos2(at, rect.top()), pos2(at, rect.bottom())],
+            Stroke::new(1.0, MARKER_COLOR),
+        );
+    }
+    let font = FontId::proportional(11.0);
+    let unit = if series.unit.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", series.unit)
+    };
+    painter.text(
+        rect.left_top() + vec2(6.0, 2.0),
+        Align2::LEFT_TOP,
+        format!("{}{unit}: {} … {}", series.name, short(low), short(high)),
+        font,
+        visuals.weak_text_color(),
+    );
+    let pointer = response.interact_pointer_pos()?;
+    let fraction = f64::from(((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0));
+    Some(first + fraction * span_x)
+}
+
+/// A number with four significant digits.
+fn short(value: f64) -> String {
+    let digits = (3 - value.abs().max(1e-12).log10().floor() as i32).clamp(0, 6) as usize;
+    format!("{value:.digits$}")
+}
+
 /// "1 mode", "3 modes".
 fn count(n: usize, unit: &str) -> String {
     if n == 1 {

@@ -23,7 +23,10 @@ fn corpus() {
         let mut head = vec![0; 8192];
         let read = std::io::Read::read(&mut &file, &mut head).unwrap_or(0);
         let format = detect_format(&head[..read]);
-        match molviz_io::open(Box::new(file)) {
+        // With the files next to it, as the app opens them.
+        let folder = molviz_vfs::LocalDir::new(path.parent().unwrap_or(Path::new(".")));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match molviz_io::open_with_neighbors(&folder, &name) {
             Ok(mut result) => {
                 opened += 1;
                 let frames = result.trajectory.num_frames();
@@ -50,6 +53,17 @@ fn corpus() {
                         }
                     }
                 }
+                let unknown = result
+                    .topology
+                    .elements
+                    .iter()
+                    .filter(|e| **e == molviz_core::Element::UNKNOWN)
+                    .count();
+                outline.push(format!(
+                    "{} bonds, {unknown} unknown, {} series",
+                    result.topology.bonds.len(),
+                    result.series.len()
+                ));
                 println!(
                     "ok\t{format:?}\t{} atoms\t{frames} frames\t{energies} energies\t{modes} modes\t{sets} sets\t{} sections\t{}\t{}",
                     result.topology.elements.len(),
@@ -62,7 +76,12 @@ fn corpus() {
                 let expected = matches!(
                     (format, &error),
                     (
-                        Some(Format::XtbLog | Format::CrestLog),
+                        Some(
+                            Format::XtbLog
+                                | Format::CrestLog
+                                | Format::LammpsLog
+                                | Format::OpenMmCsv
+                        ),
                         ParseError::NoCoordinates { .. }
                     ) | (None, ParseError::UnknownFormat)
                 );

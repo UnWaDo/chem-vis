@@ -59,7 +59,40 @@ static TABLE: [ElementData; 97] = [
     e("Pu", 1.87, 2.00, 0x006BFF), e("Am", 1.80, 2.00, 0x545CF2), e("Cm", 1.69, 2.00, 0x785CE3),
 ];
 
+/// Standard atomic weights, abridged; for elements without stable isotopes, that of the longest
+/// lived one. In daltons, 0 for the unknown element.
+#[rustfmt::skip]
+static MASSES: [f32; 97] = [
+    0.0,
+    1.008, 4.0026,
+    6.94, 9.0122, 10.81, 12.011, 14.007, 15.999, 18.998, 20.180,
+    22.990, 24.305, 26.982, 28.085, 30.974, 32.06, 35.45, 39.948,
+    39.098, 40.078, 44.956, 47.867, 50.942, 51.996, 54.938, 55.845, 58.933, 58.693, 63.546, 65.38,
+    69.723, 72.630, 74.922, 78.971, 79.904, 83.798,
+    85.468, 87.62, 88.906, 91.224, 92.906, 95.95, 98.0, 101.07, 102.91, 106.42, 107.87, 112.41,
+    114.82, 118.71, 121.76, 127.60, 126.90, 131.29,
+    132.91, 137.33, 138.91, 140.12, 140.91, 144.24, 145.0, 150.36, 151.96, 157.25, 158.93, 162.50,
+    164.93, 167.26, 168.93, 173.05, 174.97, 178.49, 180.95, 183.84, 186.21, 190.23, 192.22, 195.08,
+    196.97, 200.59, 204.38, 207.2, 208.98, 209.0, 210.0, 222.0,
+    223.0, 226.0, 227.0, 232.04, 231.04, 238.03, 237.0, 244.0, 243.0, 247.0,
+];
+
 impl Element {
+    /// In daltons; 0 for the unknown element.
+    pub fn mass(self) -> f32 {
+        MASSES.get(usize::from(self.0)).copied().unwrap_or(0.0)
+    }
+
+    /// The element whose standard atomic weight is within `tolerance` daltons of `mass`, the
+    /// nearest if several are.
+    pub fn from_mass(mass: f32, tolerance: f32) -> Option<Element> {
+        (1..MASSES.len())
+            .map(|z| (z, (MASSES[z] - mass).abs()))
+            .filter(|&(_, difference)| difference <= tolerance)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(z, _)| Element(z as u8))
+    }
+
     pub const UNKNOWN: Element = Element(0);
 
     /// Parses a symbol in any case; a trailing atom number, as in "C12", is ignored.
@@ -131,6 +164,28 @@ mod tests {
     fn out_of_range_is_unknown() {
         assert_eq!(Element::from_atomic_number(97), None);
         assert_eq!(Element(200).symbol(), "X");
+    }
+
+    #[test]
+    fn masses_line_up_with_the_elements() {
+        assert_eq!(Element(1).mass(), 1.008);
+        assert_eq!(Element(6).mass(), 12.011);
+        assert_eq!(Element(26).mass(), 55.845);
+        assert_eq!(Element(96).mass(), 247.0);
+        // The weights grow with the atomic number but for a few known inversions.
+        let inversions = (2..97u8)
+            .filter(|&z| Element(z).mass() < Element(z - 1).mass())
+            .count();
+        assert_eq!(inversions, 6, "Ar/K, Co/Ni, Te/I, Th/Pa, U/Np, Pu/Am");
+    }
+
+    #[test]
+    fn elements_from_masses() {
+        assert_eq!(Element::from_mass(12.0107, 0.3), Some(Element(6)));
+        assert_eq!(Element::from_mass(1.00794, 0.3), Some(Element(1)));
+        assert_eq!(Element::from_mass(15.9994, 0.3), Some(Element(8)));
+        assert_eq!(Element::from_mass(1.0, 0.3), Some(Element(1)));
+        assert_eq!(Element::from_mass(5.0, 0.3), None);
     }
 
     #[test]

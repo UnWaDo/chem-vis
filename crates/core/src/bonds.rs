@@ -12,11 +12,16 @@ const MAX_CELLS_PER_ATOM: f64 = 4.0;
 /// Finds bonds from geometry with a cell list, in O(N) for bounded density.
 ///
 /// `elements` and `positions` must have the same length. Atoms with non-finite coordinates get no
-/// bonds.
+/// bonds, and neither do those of unknown element: dummies and the extra points (virtual sites)
+/// of force fields sit close to atoms without being bonded to them.
 pub fn detect_bonds(elements: &[Element], positions: &[[f32; 3]]) -> Vec<[u32; 2]> {
     assert_eq!(elements.len(), positions.len());
 
-    let finite = || (0..positions.len()).filter(|&i| positions[i].iter().all(|c| c.is_finite()));
+    let finite = || {
+        (0..positions.len()).filter(|&i| {
+            elements[i] != Element::UNKNOWN && positions[i].iter().all(|c| c.is_finite())
+        })
+    };
     let Some(max_radius) = finite()
         .map(|i| elements[i].covalent_radius())
         .max_by(f32::total_cmp)
@@ -171,6 +176,13 @@ mod tests {
     #[test]
     fn overlapping_atoms_are_not_bonded() {
         assert!(detect_bonds(&[C, C], &[[0.0; 3], [0.1, 0.0, 0.0]]).is_empty());
+    }
+
+    #[test]
+    fn extra_points_are_not_bonded() {
+        let positions = [[0.0; 3], [0.3, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let bonds = detect_bonds(&[O, Element::UNKNOWN, H], &positions);
+        assert_eq!(bonds, [[0, 2]]);
     }
 
     #[test]

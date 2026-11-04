@@ -8,6 +8,9 @@ struct Uniforms {
     bond_radius: f32,
     // How far along its mode each atom is now: positions are r + displacement * mode.
     displacement: f32,
+    // Bonds longer than this are not drawn: across a periodic cell they join wrapped atoms.
+    // Zero for no limit.
+    max_bond_length: f32,
     // Shaft radius, head radius, head length and the length of the longest arrow, in angstroms.
     arrow: vec4<f32>,
     arrow_color: vec4<f32>,
@@ -175,6 +178,12 @@ fn bond_vertex(
         f32((0x31e3u & bit) != 0u),
     );
 
+    if u.max_bond_length > 0.0 && distance(a, b) > u.max_bond_length {
+        // Outside the clip volume, so nothing is drawn.
+        var hidden: BondVarying;
+        hidden.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return hidden;
+    }
     let start = (u.view * vec4<f32>(a, 1.0)).xyz;
     let end = (u.view * vec4<f32>(b, 1.0)).xyz;
     let axis = end - start;
