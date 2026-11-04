@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 eframe.workspace = true
+glam.workspace = true
 log.workspace = true
 molviz-app.workspace = true
+molviz-core.workspace = true
 molviz-render.workspace = true

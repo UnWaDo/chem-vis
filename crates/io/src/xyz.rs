@@ -8,6 +8,7 @@ use molviz_core::{
 use molviz_vfs::ReadSeek;
 
 use crate::ParseError;
+use crate::text::comment_energy;
 
 /// Where a frame is in the file, from its atom count line to the end of its last atom line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,8 @@ struct FrameSpan {
 struct Index {
     num_atoms: usize,
     frames: Vec<FrameSpan>,
+    /// From the comment lines, NaN where a comment has none.
+    energies: Vec<f64>,
 }
 
 pub(crate) fn looks_like_xyz(head: &[u8]) -> bool {
@@ -45,16 +48,17 @@ pub(crate) fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError
     };
     let (elements, frame) = source.parse_span(first)?;
     let bonds = detect_bonds(&elements, &frame.positions);
-    Ok(CalcResult {
-        topology: Topology { elements, bonds },
-        trajectory: Box::new(source),
-    })
+    Ok(
+        CalcResult::new(Topology { elements, bonds }, Box::new(source))
+            .with_energies(index.energies),
+    )
 }
 
 /// Records where the frames are without parsing atoms. Stops at the first thing that is not a
 /// complete frame of the same size, so a file cut off by a running job keeps what was written.
 fn build_index(reader: &mut impl BufRead) -> Result<Index, ParseError> {
     let mut frames = Vec::new();
+    let mut energies = Vec::new();
     let mut num_atoms = 0;
     let mut line = Vec::new();
     let mut position = 0_u64;
@@ -77,10 +81,14 @@ fn build_index(reader: &mut impl BufRead) -> Result<Index, ParseError> {
         };
 
         // The comment line and then the atom lines.
+        let mut energy = f64::NAN;
         for remaining in (0..=count).rev() {
             line.clear();
             let read = reader.read_until(b'\n', &mut line)?;
             position += read as u64;
+            if remaining == count {
+                energy = comment_energy(&String::from_utf8_lossy(&line)).unwrap_or(f64::NAN);
+            }
             if line.last() != Some(&b'\n') {
                 // A hand-written file may lack the final newline. In a trajectory that line is
                 // far more likely to be cut in the middle of a number.
@@ -95,8 +103,13 @@ fn build_index(reader: &mut impl BufRead) -> Result<Index, ParseError> {
             offset,
             len: position - offset,
         });
+        energies.push(energy);
     }
-    Ok(Index { num_atoms, frames })
+    Ok(Index {
+        num_atoms,
+        frames,
+        energies,
+    })
 }
 
 fn parse_count(line: &str) -> Option<usize> {
@@ -257,6 +270,21 @@ mod tests {
         assert_eq!(result.trajectory.num_frames(), 2);
         assert!(result.trajectory.read_frame(0).is_ok());
         assert!(result.trajectory.read_frame(1).is_err());
+    }
+
+    #[test]
+    fn energies_from_xtb_and_crest_comments() {
+        let frame = |comment: &str| format!("1\n{comment}\nH 0 0 0\n");
+        let xtb = format!(
+            "{}{}",
+            frame(" energy: -1.5 gnorm: 0.1 xtb: 6.6.1"),
+            frame(" energy: -1.75 gnorm: 0.01 xtb: 6.6.1")
+        );
+        assert_eq!(parse(&xtb).unwrap().energies, Some(vec![-1.5, -1.75]));
+        let partly = format!("{}{}", frame("  -42.5"), frame("no energy"));
+        let energies = parse(&partly).unwrap().energies.unwrap();
+        assert!(energies[0] == -42.5 && energies[1].is_nan());
+        assert_eq!(parse(WATER).unwrap().energies, None);
     }
 
     #[test]

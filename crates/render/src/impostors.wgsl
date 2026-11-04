@@ -6,6 +6,11 @@ struct Uniforms {
     view: mat4x4<f32>,
     projection: mat4x4<f32>,
     bond_radius: f32,
+    // How far along its mode each atom is now: positions are r + displacement * mode.
+    displacement: f32,
+    // Shaft radius, head radius, head length and the length of the longest arrow, in angstroms.
+    arrow: vec4<f32>,
+    arrow_color: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -63,6 +68,21 @@ fn vs_sphere(
     @location(1) radius: f32,
     @location(2) color: vec4<f32>,
 ) -> SphereVarying {
+    return sphere_vertex(vertex, position, radius, color);
+}
+
+@vertex
+fn vs_sphere_vibrating(
+    @builtin(vertex_index) vertex: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) radius: f32,
+    @location(2) color: vec4<f32>,
+    @location(3) mode: vec3<f32>,
+) -> SphereVarying {
+    return sphere_vertex(vertex, position + u.displacement * mode, radius, color);
+}
+
+fn sphere_vertex(vertex: u32, position: vec3<f32>, radius: f32, color: vec4<f32>) -> SphereVarying {
     let corner = vec2<f32>(f32(vertex & 1u), f32((vertex >> 1u) & 1u)) * 2.0 - 1.0;
     let center = (u.view * vec4<f32>(position, 1.0)).xyz;
 
@@ -121,6 +141,30 @@ fn vs_bond(
     @location(1) b: vec3<f32>,
     @location(2) color_a: vec4<f32>,
     @location(3) color_b: vec4<f32>,
+) -> BondVarying {
+    return bond_vertex(vertex, a, b, color_a, color_b);
+}
+
+@vertex
+fn vs_bond_vibrating(
+    @builtin(vertex_index) vertex: u32,
+    @location(0) a: vec3<f32>,
+    @location(1) b: vec3<f32>,
+    @location(2) color_a: vec4<f32>,
+    @location(3) color_b: vec4<f32>,
+    @location(4) mode_a: vec3<f32>,
+    @location(5) mode_b: vec3<f32>,
+) -> BondVarying {
+    let d = u.displacement;
+    return bond_vertex(vertex, a + d * mode_a, b + d * mode_b, color_a, color_b);
+}
+
+fn bond_vertex(
+    vertex: u32,
+    a: vec3<f32>,
+    b: vec3<f32>,
+    color_a: vec4<f32>,
+    color_b: vec4<f32>,
 ) -> BondVarying {
     // A box around the cylinder, as a 14 vertex triangle strip. Unlike a quad it keeps covering the
     // cylinder when the bond points at the camera.
@@ -187,4 +231,66 @@ fn fs_bond(in: BondVarying) -> Fragment {
     let normal = normalize(origin + ray * t - direction * height);
     let color = select(in.color_b, in.color_a, height < length * 0.5);
     return Fragment(vec4<f32>(encoded(shade(color, normal, ray)), alpha), depth);
+}
+
+// Arrows along a normal mode are real meshes, not impostors: they are few, and multisampling then
+// smooths their edges. One unit mesh is stretched per atom: `picks` chooses, for each vertex, the
+// height (base, end of shaft, tip), the radius (axis, shaft, head) and the kind of normal (radial,
+// down the axis, cone).
+
+struct ArrowVarying {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) view_position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+};
+
+@vertex
+fn vs_arrow(
+    @location(0) ring: vec2<f32>,
+    @location(1) picks: vec3<f32>,
+    @location(2) start: vec3<f32>,
+    @location(3) mode: vec3<f32>,
+) -> ArrowVarying {
+    let vector = mode * u.arrow.w;
+    let length = max(sqrt(dot(vector, vector)), 1e-6);
+    let direction = vector / length;
+    // Short arrows get a smaller head rather than a head longer than the arrow.
+    let shrink = min(1.0, 0.6 * length / u.arrow.z);
+    let head_length = u.arrow.z * shrink;
+    let head_radius = u.arrow.y * shrink;
+    let shaft_radius = min(u.arrow.x, 0.6 * head_radius);
+
+    let heights = vec3<f32>(0.0, length - head_length, length);
+    let radii = vec3<f32>(0.0, shaft_radius, head_radius);
+    let height = heights[u32(picks.x)];
+    let radius = radii[u32(picks.y)];
+
+    let side = perpendicular(direction);
+    let other_side = cross(direction, side);
+    let outward = side * ring.x + other_side * ring.y;
+    let cone = normalize(outward * head_length + direction * head_radius);
+    var normal = outward;
+    if picks.z > 1.5 {
+        normal = cone;
+    } else if picks.z > 0.5 {
+        normal = -direction;
+    }
+
+    let world = start + direction * height + outward * radius;
+    var out: ArrowVarying;
+    out.view_position = (u.view * vec4<f32>(world, 1.0)).xyz;
+    out.clip = u.projection * vec4<f32>(out.view_position, 1.0);
+    out.normal = (u.view * vec4<f32>(normal, 0.0)).xyz;
+    return out;
+}
+
+@fragment
+fn fs_arrow(in: ArrowVarying) -> @location(0) vec4<f32> {
+    let ray = normalize(in.view_position);
+    var normal = normalize(in.normal);
+    // Inside faces seen through a gap still get light.
+    if dot(normal, ray) > 0.0 {
+        normal = -normal;
+    }
+    return vec4<f32>(encoded(shade(linear(u.arrow_color.rgb), normal, ray)), 1.0);
 }

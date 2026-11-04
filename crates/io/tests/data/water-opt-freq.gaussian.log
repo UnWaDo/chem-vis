@@ -1,0 +1,139 @@
+ Entering Gaussian System, Link 0=g16
+ Input=water.gjf
+ Output=water.log
+ Hand-written test excerpt: an optimisation of water, then frequencies in a second job.
+ ******************************************
+ Gaussian 16:  ES64L-G16RevC.01  3-Jul-2019
+                 6-Nov-2026
+ ******************************************
+ -------------------
+ #p B3LYP/def2SVP opt
+ -------------------
+ Symbolic Z-matrix:
+ Charge =  0 Multiplicity = 1
+ O                     0.        0.        0.117
+ H                     0.        0.757    -0.469
+ H                     0.       -0.757    -0.469
+
+                           Input orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          8           0        0.000000    0.000000    0.117000
+      2          1           0        0.000000    0.757000   -0.469000
+      3          1           0        0.000000   -0.757000   -0.469000
+ ---------------------------------------------------------------------
+                    Distance matrix (angstroms):
+                    1          2          3
+     1  O    0.000000
+     2  H    0.961012   0.000000
+     3  H    0.961012   1.514000   0.000000
+ Stoichiometry    H2O
+ Framework group  C2V[C2(O),SGV(H2)]
+ Deg. of freedom     2
+ Full point group                 C2V     NOp   4
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          8           0        0.000000    0.000000    0.119100
+      2          1           0        0.000000    0.757000   -0.476400
+      3          1           0        0.000000   -0.757000   -0.476400
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -76.3223845813     A.U. after   10 cycles
+            NFock= 10  Conv=0.43D-08     -V/T= 2.0082
+ GradGradGradGradGradGradGradGradGradGradGradGradGradGradGradGradGradGrad
+ Berny optimization.
+ Step number   1 out of a maximum of   20
+                           Input orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          8           0        0.000000    0.000000    0.113810
+      2          1           0        0.000000    0.758950   -0.467405
+      3          1           0        0.000000   -0.758950   -0.467405
+ ---------------------------------------------------------------------
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          8           0        0.000000    0.000000    0.116300
+      2          1           0        0.000000    0.758950   -0.465200
+      3          1           0        0.000000   -0.758950   -0.465200
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -76.3266639955     A.U. after    8 cycles
+            NFock=  8  Conv=0.21D-08     -V/T= 2.0083
+ Berny optimization.
+ Step number   2 out of a maximum of   20
+ Optimization completed.
+    -- Stationary point found.
+ Normal termination of Gaussian 16 at Fri Nov  6 10:00:00 2026.
+ Link1:  Proceeding to internal job step number  2.
+ --------------------------------------------------------
+ #p Geom=AllCheck Guess=TCheck B3LYP/def2SVP Freq
+ --------------------------------------------------------
+                           Input orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          8           0        0.000000    0.000000    0.113900
+      2          1           0        0.000000    0.759020   -0.466950
+      3          1           0        0.000000   -0.759020   -0.466950
+ ---------------------------------------------------------------------
+                         Standard orientation:
+ ---------------------------------------------------------------------
+ Center     Atomic      Atomic             Coordinates (Angstroms)
+ Number     Number       Type             X           Y           Z
+ ---------------------------------------------------------------------
+      1          8           0        0.000000    0.000000    0.116700
+      2          1           0        0.000000    0.759000   -0.466900
+      3          1           0        0.000000   -0.759000   -0.466900
+ ---------------------------------------------------------------------
+ SCF Done:  E(RB3LYP) =  -76.3266640524     A.U. after    1 cycles
+ Low frequencies ---   -0.0012   -0.0007    0.0005   12.3456   15.4321   20.1111
+ Low frequencies --- 1638.4781 3843.2201 3949.1599
+ Harmonic frequencies (cm**-1), IR intensities (KM/Mole), Raman scattering
+ activities (A**4/AMU), depolarization ratios for plane and unpolarized
+ incident light, reduced masses (AMU), force constants (mDyne/A),
+ and normal coordinates:
+                      1                      2                      3
+                     A1                     A1                     B2
+ Frequencies ---  1638.4781              3843.2201              3949.1599
+ Reduced masses ---     1.0827                 1.0451                 1.0818
+ Force constants ---     1.7126                 9.0951                 9.9407
+ IR Intensities ---    62.3929                 2.7347                18.5994
+ Coord Atom Element:
+   1     1     8          0.00000   0.00000   0.00000
+   2     1     8          0.00000   0.00000  -0.06943
+   3     1     8         -0.06931   0.04901   0.00000
+   1     2     1          0.00000   0.00000   0.00000
+   2     2     1          0.42773   0.58309   0.55113
+   3     2     1          0.55010  -0.38901  -0.43744
+   1     3     1          0.00000   0.00000   0.00000
+   2     3     1         -0.42773  -0.58309   0.55113
+   3     3     1          0.55010  -0.38901   0.43744
+ Harmonic frequencies (cm**-1), IR intensities (KM/Mole), Raman scattering
+ activities (A**4/AMU), depolarization ratios for plane and unpolarized
+ incident light, reduced masses (AMU), force constants (mDyne/A),
+ and normal coordinates:
+                      1                      2                      3
+                     A1                     A1                     B2
+ Frequencies --   1638.4781              3843.2201              3949.1599
+ Red. masses --      1.0827                 1.0451                 1.0818
+ Frc consts  --      1.7126                 9.0951                 9.9407
+ IR Inten    --     62.3929                 2.7347                18.5994
+  Atom  AN      X      Y      Z        X      Y      Z        X      Y      Z
+     1   8     0.00   0.00  -0.07     0.00   0.00   0.05     0.00  -0.07   0.00
+     2   1     0.00   0.43   0.55     0.00   0.58  -0.39     0.00   0.58  -0.40
+     3   1     0.00  -0.43   0.55     0.00  -0.58  -0.39     0.00   0.58   0.40
+
+ -------------------
+ - Thermochemistry -
+ -------------------
+ Temperature   298.150 Kelvin.  Pressure   1.00000 Atm.
+ Normal termination of Gaussian 16 at Fri Nov  6 10:00:05 2026.

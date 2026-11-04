@@ -5,7 +5,9 @@ mod camera;
 mod scene;
 
 pub use camera::OrbitCamera;
-pub use scene::{MAX_SAMPLE_COUNT, SceneData, SceneRenderer, TARGET_FORMAT};
+pub use scene::{
+    MAX_SAMPLE_COUNT, RenderOptions, SceneData, SceneRenderer, TARGET_FORMAT, VibrationData,
+};
 
 /// Which graphics APIs to use on this platform. GL is the fallback for weak Android drivers.
 pub fn preferred_backends() -> wgpu::Backends {

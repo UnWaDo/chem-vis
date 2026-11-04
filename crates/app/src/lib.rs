@@ -4,12 +4,19 @@ use std::io::Cursor;
 use std::path::Path;
 
 use glam::Vec3;
-use molviz_core::{Topology, TrajectorySource};
-use molviz_render::{OrbitCamera, SceneData, SceneRenderer};
+use molviz_core::{
+    Element, FrameSet, FrameSetKind, Section, Topology, TrajectorySource, Vibrations, detect_bonds,
+};
+use molviz_render::{OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData};
 use molviz_vfs::{LocalDir, ReadSeek, Vfs};
 
 const DEMO: &str = include_str!("../assets/benzene.xyz");
 const BOND_RADIUS: f32 = 0.12;
+/// Of the arrow of the atom that moves most, in angstroms.
+const ARROW_LENGTH: f32 = 1.4;
+pub const DEFAULT_AMPLITUDE: f32 = 0.35;
+/// One period of the vibration on screen, in seconds; real ones are femtoseconds.
+pub const DEFAULT_PERIOD: f64 = 1.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AtomStyle {
@@ -17,16 +24,70 @@ pub enum AtomStyle {
     BallAndStick,
     Spacefill,
     Sticks,
+    /// After GaussView: smaller balls, thick bonds, its colours; on white.
+    GaussView,
 }
 
 impl AtomStyle {
-    pub const ALL: [AtomStyle; 3] = [Self::BallAndStick, Self::Spacefill, Self::Sticks];
+    pub const ALL: [AtomStyle; 4] = [
+        Self::BallAndStick,
+        Self::Spacefill,
+        Self::Sticks,
+        Self::GaussView,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::BallAndStick => "Ball and stick",
             Self::Spacefill => "Spacefill",
             Self::Sticks => "Sticks",
+            Self::GaussView => "GaussView",
+        }
+    }
+
+    /// The background the style wants, sRGB; `None` leaves it to the UI.
+    pub fn background(self) -> Option<[u8; 3]> {
+        (self == Self::GaussView).then_some([255, 255, 255])
+    }
+
+    fn bond_radius(self) -> f32 {
+        match self {
+            Self::GaussView => 0.15,
+            _ => BOND_RADIUS,
+        }
+    }
+}
+
+/// Text next to each atom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Labels {
+    #[default]
+    None,
+    Elements,
+    /// From one, as programs number atoms in their output.
+    Numbers,
+    Both,
+}
+
+impl Labels {
+    pub const CHOICES: [Labels; 3] = [Self::Elements, Self::Numbers, Self::Both];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "No labels",
+            Self::Elements => "Elements",
+            Self::Numbers => "Atom numbers",
+            Self::Both => "Elements and numbers",
+        }
+    }
+
+    /// The text for atom `index`, or `None` for no label.
+    pub fn text(self, index: usize, element: Element) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Elements => Some(element.symbol().to_owned()),
+            Self::Numbers => Some((index + 1).to_string()),
+            Self::Both => Some(format!("{}{}", element.symbol(), index + 1)),
         }
     }
 }
@@ -35,9 +96,22 @@ struct Molecule {
     name: String,
     topology: Topology,
     trajectory: Box<dyn TrajectorySource>,
+    energies: Option<Vec<f64>>,
+    sections: Vec<Section>,
+    /// The section being looked at.
+    section: Option<usize>,
     frame: usize,
     positions: Vec<[f32; 3]>,
     comment: String,
+    /// The mode being shown, scaled so that the atom that moves most moves by one angstrom.
+    mode: Option<(usize, Vec<[f32; 3]>)>,
+}
+
+/// The view as `fit` left it, to fit again when the viewport changes shape before the user has
+/// moved the camera.
+struct Fitted {
+    camera: OrbitCamera,
+    aspect: f32,
 }
 
 /// What the renderer has yet to learn about.
@@ -52,10 +126,20 @@ pub struct Viewer {
     pub camera: OrbitCamera,
     /// The last thing that went wrong, for the user to read.
     pub error: Option<String>,
+    /// How far atoms swing along a mode, in angstroms for the atom that moves most.
+    pub amplitude: f32,
+    /// One period of the animation, in seconds.
+    pub period: f64,
+    pub show_arrows: bool,
+    pub labels: Labels,
+    /// Find bonds again whenever the geometry changes, as for a scan that breaks bonds.
+    auto_rebond: bool,
     style: AtomStyle,
     molecule: Option<Molecule>,
     stale: Stale,
+    vibration_stale: bool,
     fit_pending: bool,
+    fitted: Option<Fitted>,
 }
 
 impl Default for Viewer {
@@ -69,10 +153,17 @@ impl Viewer {
         Self {
             camera: OrbitCamera::default(),
             error: None,
+            amplitude: DEFAULT_AMPLITUDE,
+            period: DEFAULT_PERIOD,
+            show_arrows: false,
+            labels: Labels::None,
+            auto_rebond: false,
             style: AtomStyle::default(),
             molecule: None,
             stale: Stale::Nothing,
+            vibration_stale: false,
             fit_pending: false,
+            fitted: None,
         }
     }
 
@@ -98,14 +189,28 @@ impl Viewer {
         let result = molviz_io::open(file)
             .map_err(|e| e.to_string())
             .and_then(|mut result| {
-                let frame = result.trajectory.read_frame(0).map_err(|e| e.to_string())?;
+                // An optimization is shown at its result, a trajectory from its start.
+                let frame = match result.sections.first() {
+                    Some(Section::Frames(set)) if set.kind != FrameSetKind::Trajectory => {
+                        set.frames.last().copied().unwrap_or(0)
+                    }
+                    _ => 0,
+                };
+                let read = result
+                    .trajectory
+                    .read_frame(frame)
+                    .map_err(|e| e.to_string())?;
                 Ok(Molecule {
                     name: name.to_owned(),
                     topology: result.topology,
                     trajectory: result.trajectory,
-                    frame: 0,
-                    positions: frame.positions,
-                    comment: frame.comment,
+                    energies: result.energies,
+                    section: (!result.sections.is_empty()).then_some(0),
+                    sections: result.sections,
+                    frame,
+                    positions: read.positions,
+                    comment: read.comment,
+                    mode: None,
                 })
             });
         match result {
@@ -135,34 +240,226 @@ impl Viewer {
         self.molecule.as_ref().map_or(0, |m| m.topology.bonds.len())
     }
 
+    pub fn elements(&self) -> &[Element] {
+        self.molecule
+            .as_ref()
+            .map_or(&[], |m| m.topology.elements.as_slice())
+    }
+
     pub fn num_frames(&self) -> usize {
         self.molecule
             .as_ref()
             .map_or(0, |m| m.trajectory.num_frames())
     }
 
+    /// In the whole trajectory.
     pub fn frame(&self) -> usize {
         self.molecule.as_ref().map_or(0, |m| m.frame)
     }
 
+    /// Shows a frame; this ends the animation of a mode, and leaves a section of modes for one
+    /// with the frame.
     pub fn set_frame(&mut self, index: usize) {
+        let showing_mode = self.mode().is_some();
         let Some(molecule) = &mut self.molecule else {
             return;
         };
-        if index == molecule.frame {
+        if index == molecule.frame && !showing_mode {
             return;
         }
+        if self.load_frame(index)
+            && let Some(molecule) = &mut self.molecule
+            && let Some(Section::Vibrations(_)) = molecule.section.map(|s| &molecule.sections[s])
+        {
+            molecule.section = frames_section_of(&molecule.sections, index);
+        }
+    }
+
+    /// Reads a frame and shows it without a mode; false if it could not be read.
+    fn load_frame(&mut self, index: usize) -> bool {
+        let Some(molecule) = &mut self.molecule else {
+            return false;
+        };
         match molecule.trajectory.read_frame(index) {
             Ok(frame) if frame.positions.len() == molecule.positions.len() => {
                 molecule.frame = index;
                 molecule.positions = frame.positions;
                 molecule.comment = frame.comment;
-                self.stale = self.stale.max(Stale::Positions);
+                if molecule.mode.take().is_some() {
+                    self.vibration_stale = true;
+                }
+                self.geometry_changed();
+                true
             }
             Ok(_) => {
                 self.error = Some(format!("frame {index} has a different number of atoms"));
+                false
             }
-            Err(error) => self.error = Some(format!("frame {index}: {error}")),
+            Err(error) => {
+                self.error = Some(format!("frame {index}: {error}"));
+                false
+            }
+        }
+    }
+
+    /// Optimizations, sets of modes and so on, in file order.
+    pub fn sections(&self) -> &[Section] {
+        self.molecule
+            .as_ref()
+            .map_or(&[], |m| m.sections.as_slice())
+    }
+
+    pub fn section(&self) -> Option<usize> {
+        self.molecule.as_ref()?.section
+    }
+
+    /// Looks at a section: the frames of one stay where they are if the frame shown is one of
+    /// them, and a set of modes shows the geometry it belongs to.
+    pub fn set_section(&mut self, index: usize) {
+        let Some(molecule) = &mut self.molecule else {
+            return;
+        };
+        if molecule.section == Some(index) {
+            return;
+        }
+        let Some(section) = molecule.sections.get(index).cloned() else {
+            return;
+        };
+        let previous = molecule.section.map(|s| molecule.sections[s].clone());
+        molecule.section = Some(index);
+        match section {
+            Section::Frames(set) => {
+                let frame = if set.frames.contains(&molecule.frame) {
+                    molecule.frame
+                } else {
+                    set.frames.last().copied().unwrap_or(0)
+                };
+                // The geometry of a set of modes may not be the frame's, so read it again.
+                let from_modes = matches!(previous, Some(Section::Vibrations(_)));
+                if from_modes || frame != molecule.frame {
+                    self.load_frame(frame);
+                }
+            }
+            Section::Vibrations(vibrations) => {
+                molecule.positions = vibrations.positions.clone();
+                if let Some(frame) = vibrations.frame {
+                    molecule.frame = frame;
+                }
+                if molecule.mode.take().is_some() {
+                    self.vibration_stale = true;
+                }
+                self.geometry_changed();
+            }
+        }
+    }
+
+    /// The frames to step through now: those of the section looked at, or for a set of modes
+    /// those of the section its geometry is in.
+    pub fn frames_in_view(&self) -> Option<&FrameSet> {
+        let molecule = self.molecule.as_ref()?;
+        let index = match &molecule.sections[molecule.section?] {
+            Section::Frames(_) => molecule.section?,
+            Section::Vibrations(v) => frames_section_of(&molecule.sections, v.frame?)?,
+        };
+        match &molecule.sections[index] {
+            Section::Frames(set) => Some(set),
+            Section::Vibrations(_) => None,
+        }
+    }
+
+    /// In hartree for every frame, NaN for frames without one.
+    pub fn energies(&self) -> Option<&[f64]> {
+        self.molecule.as_ref()?.energies.as_deref()
+    }
+
+    /// Of the frame shown.
+    pub fn energy(&self) -> Option<f64> {
+        let energy = *self.energies()?.get(self.frame())?;
+        energy.is_finite().then_some(energy)
+    }
+
+    /// The set of modes looked at.
+    pub fn vibrations(&self) -> Option<&Vibrations> {
+        let molecule = self.molecule.as_ref()?;
+        match &molecule.sections[molecule.section?] {
+            Section::Vibrations(vibrations) => Some(vibrations),
+            Section::Frames(_) => None,
+        }
+    }
+
+    pub fn mode(&self) -> Option<usize> {
+        self.molecule
+            .as_ref()?
+            .mode
+            .as_ref()
+            .map(|(index, _)| *index)
+    }
+
+    /// Animates a mode of the set looked at, or with `None` stops on its geometry.
+    pub fn set_mode(&mut self, index: Option<usize>) {
+        if index == self.mode() {
+            return;
+        }
+        let Some(vibrations) = self.vibrations() else {
+            return;
+        };
+        let mode = match index {
+            Some(index) => match vibrations.modes.get(index) {
+                Some(mode) => Some((index, mode.normalized())),
+                None => return,
+            },
+            None => None,
+        };
+        let positions = vibrations.positions.clone();
+        let frame = vibrations.frame;
+        let molecule = self.molecule.as_mut().expect("has vibrations");
+        molecule.positions = positions;
+        if let Some(frame) = frame {
+            molecule.frame = frame;
+        }
+        molecule.mode = mode;
+        self.vibration_stale = true;
+        self.geometry_changed();
+    }
+
+    /// Whether the picture changes with time, so that it needs drawing again.
+    pub fn is_animating(&self) -> bool {
+        self.mode().is_some() && self.amplitude > 0.0
+    }
+
+    fn displacement(&self, time: f64) -> f32 {
+        if self.mode().is_none() {
+            return 0.0;
+        }
+        let phase = (std::f64::consts::TAU * time / self.period.max(0.05)).sin() as f32;
+        self.amplitude * phase
+    }
+
+    /// Where the atoms are drawn at `time`, in seconds, with the mode shown.
+    pub fn displayed_positions(&self, time: f64) -> Vec<Vec3> {
+        let Some(molecule) = &self.molecule else {
+            return Vec::new();
+        };
+        let displacement = self.displacement(time);
+        let mode = molecule.mode.as_ref().map(|(_, mode)| mode.as_slice());
+        molecule
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let offset = mode.map_or(Vec3::ZERO, |m| Vec3::from(m[i]) * displacement);
+                Vec3::from(p) + offset
+            })
+            .collect()
+    }
+
+    /// How to draw the scene at `time`, in seconds, on `background` unless the style has its own.
+    pub fn render_options(&self, time: f64, background: [u8; 3]) -> RenderOptions {
+        let showing_mode = self.mode().is_some();
+        RenderOptions {
+            background: self.style.background().unwrap_or(background),
+            displacement: self.displacement(time),
+            arrow_length: (showing_mode && self.show_arrows).then_some(ARROW_LENGTH),
         }
     }
 
@@ -174,6 +471,35 @@ impl Viewer {
         if style != self.style {
             self.style = style;
             self.stale = Stale::Scene;
+        }
+    }
+
+    /// Finds the bonds again from the covalent radii, for the geometry shown.
+    pub fn rebond(&mut self) {
+        if let Some(molecule) = &mut self.molecule {
+            let bonds = detect_bonds(&molecule.topology.elements, &molecule.positions);
+            if bonds != molecule.topology.bonds {
+                molecule.topology.bonds = bonds;
+                self.stale = Stale::Scene;
+            }
+        }
+    }
+
+    pub fn auto_rebond(&self) -> bool {
+        self.auto_rebond
+    }
+
+    pub fn set_auto_rebond(&mut self, on: bool) {
+        self.auto_rebond = on;
+        if on {
+            self.rebond();
+        }
+    }
+
+    fn geometry_changed(&mut self) {
+        self.stale = self.stale.max(Stale::Positions);
+        if self.auto_rebond {
+            self.rebond();
         }
     }
 
@@ -190,11 +516,8 @@ impl Viewer {
         queue: &wgpu::Queue,
         aspect: f32,
     ) {
-        if let (true, Some(molecule)) = (self.fit_pending, &self.molecule) {
-            let (center, radius) = bounding_sphere(&molecule.positions);
-            self.camera.fit(center, radius, aspect);
-            self.fit_pending = false;
-        }
+        self.update_camera(aspect);
+        let new_scene = self.stale == Stale::Scene;
         match (self.stale, &self.molecule) {
             (Stale::Scene, Some(molecule)) => {
                 let (radii, colors, bonds) = style_atoms(self.style, &molecule.topology);
@@ -205,7 +528,7 @@ impl Viewer {
                         radii: &radii,
                         colors: &colors,
                         bonds,
-                        bond_radius: BOND_RADIUS,
+                        bond_radius: self.style.bond_radius(),
                     },
                 );
             }
@@ -214,8 +537,48 @@ impl Viewer {
             }
             _ => {}
         }
+        // A new scene has no mode on the GPU.
+        if let (true, Some(molecule)) = (new_scene || self.vibration_stale, &self.molecule) {
+            let vibration = molecule.mode.as_ref().map(|(_, mode)| VibrationData {
+                positions: &molecule.positions,
+                mode,
+            });
+            renderer.set_vibration(device, vibration);
+        }
         self.stale = Stale::Nothing;
+        self.vibration_stale = false;
     }
+}
+
+impl Viewer {
+    /// Fits the view when asked to, and again when the viewport changes shape (a phone turned, a
+    /// window resized) as long as the user has not moved the camera since.
+    fn update_camera(&mut self, aspect: f32) {
+        let reshaped = self
+            .fitted
+            .as_ref()
+            .is_some_and(|fitted| fitted.camera == self.camera && fitted.aspect != aspect);
+        if let (true, Some(molecule)) = (self.fit_pending || reshaped, &self.molecule) {
+            let (center, radius) = bounding_sphere(&molecule.positions);
+            self.camera.fit(center, radius, aspect);
+            self.fit_pending = false;
+            self.fitted = Some(Fitted {
+                camera: self.camera.clone(),
+                aspect,
+            });
+        }
+    }
+}
+
+/// The section of frames that has `frame`, preferring an optimization to the summary of a scan.
+fn frames_section_of(sections: &[Section], frame: usize) -> Option<usize> {
+    let has = |kind_ok: fn(FrameSetKind) -> bool| {
+        sections.iter().position(|section| match section {
+            Section::Frames(set) => kind_ok(set.kind) && set.frames.contains(&frame),
+            Section::Vibrations(_) => false,
+        })
+    };
+    has(|kind| kind != FrameSetKind::Scan).or_else(|| has(|_| true))
 }
 
 fn style_atoms(style: AtomStyle, topology: &Topology) -> (Vec<f32>, Vec<[u8; 4]>, &[[u32; 2]]) {
@@ -226,12 +589,16 @@ fn style_atoms(style: AtomStyle, topology: &Topology) -> (Vec<f32>, Vec<[u8; 4]>
             AtomStyle::BallAndStick => 0.1 + 0.3 * element.covalent_radius(),
             AtomStyle::Spacefill => element.vdw_radius(),
             AtomStyle::Sticks => BOND_RADIUS,
+            AtomStyle::GaussView => 0.2 + 0.25 * element.covalent_radius(),
         })
         .collect();
     let colors = elements
         .iter()
-        .map(|element| {
-            let [r, g, b] = element.color();
+        .map(|&element| {
+            let [r, g, b] = match style {
+                AtomStyle::GaussView => gaussview_color(element),
+                _ => element.color(),
+            };
             [r, g, b, 255]
         })
         .collect();
@@ -241,6 +608,18 @@ fn style_atoms(style: AtomStyle, topology: &Topology) -> (Vec<f32>, Vec<[u8; 4]>
         &topology.bonds
     };
     (radii, colors, bonds)
+}
+
+/// GaussView's colours where they differ from the usual ones: darker carbon, and hydrogen that
+/// shows on white.
+fn gaussview_color(element: Element) -> [u8; 3] {
+    match element.0 {
+        1 => [222, 222, 222],
+        6 => [105, 105, 105],
+        7 => [40, 60, 245],
+        8 => [235, 20, 20],
+        _ => element.color(),
+    }
 }
 
 /// The centre of the bounding box and the radius around it, in angstroms.
@@ -256,7 +635,7 @@ fn bounding_sphere(positions: &[[f32; 3]]) -> (Vec3, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use molviz_core::Element;
+    use molviz_core::Mode;
 
     const TWO_FRAMES: &str = "2\nfirst\nC 0 0 0\nO 1.2 0 0\n2\nsecond\nC 0 0 0\nO 1.3 0 0\n";
 
@@ -273,6 +652,7 @@ mod tests {
         assert_eq!(viewer.error, None);
         assert_eq!(viewer.num_atoms(), 12);
         assert_eq!(viewer.num_bonds(), 12);
+        assert!(viewer.sections().is_empty());
     }
 
     #[test]
@@ -328,6 +708,146 @@ mod tests {
         assert!(bonds.is_empty());
         assert!(fill[0] > ball[0]);
         assert!(ball[1] > BOND_RADIUS);
+    }
+
+    #[test]
+    fn gaussview_is_on_white() {
+        let mut viewer = Viewer::new();
+        assert_eq!(viewer.render_options(0.0, [1, 2, 3]).background, [1, 2, 3]);
+        viewer.set_style(AtomStyle::GaussView);
+        assert_eq!(viewer.render_options(0.0, [1, 2, 3]).background, [255; 3]);
+    }
+
+    #[test]
+    fn energies_of_the_frames() {
+        let text = "1\n energy: -1.5\nH 0 0 0\n1\n energy: -1.25\nH 0 0 0.1\n";
+        let mut viewer = viewer(Box::leak(text.to_owned().into_boxed_str()));
+        assert_eq!(viewer.energies(), Some(&[-1.5, -1.25][..]));
+        assert_eq!(viewer.energy(), Some(-1.5));
+        viewer.set_frame(1);
+        assert_eq!(viewer.energy(), Some(-1.25));
+    }
+
+    /// An optimization of three frames with modes after its first and its last frame.
+    fn with_sections() -> Viewer {
+        let mut viewer =
+            viewer("2\n\nC 0 0 0\nO 1.4 0 0\n2\n\nC 0 0 0\nO 1.3 0 0\n2\n\nC 0 0 0\nO 1.2 0 0\n");
+        let modes = |frame: usize, x: f32| {
+            Section::Vibrations(Vibrations {
+                positions: vec![[0.0; 3], [x, 0.0, 0.0]],
+                frame: Some(frame),
+                modes: vec![Mode {
+                    frequency: 2100.0,
+                    ir_intensity: None,
+                    displacements: vec![[0.5, 0.0, 0.0], [-0.25, 0.0, 0.0]],
+                }],
+            })
+        };
+        let molecule = viewer.molecule.as_mut().unwrap();
+        molecule.sections = vec![
+            Section::Frames(FrameSet {
+                kind: FrameSetKind::Optimization,
+                frames: vec![0, 1, 2],
+            }),
+            modes(0, 1.4),
+            modes(2, 1.2),
+        ];
+        viewer
+    }
+
+    #[test]
+    fn a_set_of_modes_moves_to_its_frame() {
+        let mut viewer = with_sections();
+        viewer.set_section(2);
+        assert_eq!(viewer.frame(), 2);
+        assert_eq!(viewer.frames_in_view().unwrap().frames, [0, 1, 2]);
+        viewer.set_mode(Some(0));
+        assert_eq!(viewer.mode(), Some(0));
+        let molecule = viewer.molecule.as_ref().unwrap();
+        assert_eq!(molecule.positions[1], [1.2, 0.0, 0.0]);
+        assert_eq!(molecule.mode.as_ref().unwrap().1[0], [1.0, 0.0, 0.0]);
+        assert!(viewer.is_animating());
+
+        viewer.set_section(1);
+        assert_eq!((viewer.frame(), viewer.mode()), (0, None));
+        assert_eq!(
+            viewer.molecule.as_ref().unwrap().positions[1],
+            [1.4, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn a_frame_ends_the_mode_and_goes_back_to_the_frames() {
+        let mut viewer = with_sections();
+        viewer.set_section(2);
+        viewer.set_mode(Some(0));
+        viewer.set_frame(1);
+        assert_eq!(viewer.mode(), None);
+        assert_eq!(viewer.section(), Some(0));
+        assert_eq!(
+            viewer.molecule.as_ref().unwrap().positions[1],
+            [1.3, 0.0, 0.0]
+        );
+        viewer.set_mode(Some(0));
+        assert_eq!(viewer.mode(), None, "no modes in an optimization");
+    }
+
+    #[test]
+    fn the_mode_swings_in_time() {
+        let mut viewer = with_sections();
+        viewer.set_section(2);
+        let still = viewer.render_options(0.3, [0; 3]);
+        assert_eq!((still.displacement, still.arrow_length), (0.0, None));
+        viewer.set_mode(Some(0));
+        let quarter = viewer.render_options(DEFAULT_PERIOD / 4.0, [0; 3]);
+        assert!((quarter.displacement - DEFAULT_AMPLITUDE).abs() < 1e-6);
+        assert_eq!(quarter.arrow_length, None, "vectors are off at first");
+        viewer.show_arrows = true;
+        assert_eq!(
+            viewer.render_options(0.0, [0; 3]).arrow_length,
+            Some(ARROW_LENGTH)
+        );
+        viewer.period = 2.0 * DEFAULT_PERIOD;
+        let slower = viewer.render_options(DEFAULT_PERIOD / 4.0, [0; 3]);
+        assert!(slower.displacement < quarter.displacement);
+        // Labels follow: the first atom moves along x by the whole amplitude at a quarter period.
+        let moved = viewer.displayed_positions(viewer.period / 4.0);
+        assert!((moved[0].x - DEFAULT_AMPLITUDE).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rebond_follows_the_geometry() {
+        let mut viewer = viewer("2\n\nH 0 0 0\nH 3 0 0\n2\n\nH 0 0 0\nH 0.75 0 0\n");
+        assert_eq!(viewer.num_bonds(), 0);
+        viewer.set_frame(1);
+        assert_eq!(viewer.num_bonds(), 0);
+        viewer.rebond();
+        assert_eq!(viewer.num_bonds(), 1);
+        viewer.set_auto_rebond(true);
+        viewer.set_frame(0);
+        assert_eq!(viewer.num_bonds(), 0);
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(Labels::Elements.text(0, Element(6)).as_deref(), Some("C"));
+        assert_eq!(Labels::Numbers.text(4, Element(6)).as_deref(), Some("5"));
+        assert_eq!(Labels::Both.text(4, Element(8)).as_deref(), Some("O5"));
+        assert_eq!(Labels::None.text(0, Element(6)), None);
+    }
+
+    #[test]
+    fn the_view_fits_again_when_the_viewport_turns_unless_moved() {
+        let mut viewer = viewer(TWO_FRAMES);
+        viewer.update_camera(2.0);
+        let wide = viewer.camera.distance;
+        viewer.update_camera(0.5);
+        assert!(viewer.camera.distance > wide);
+
+        viewer.camera.rotate(0.3, 0.0);
+        let moved = viewer.camera.clone();
+        viewer.update_camera(2.0);
+        assert_eq!(viewer.camera, moved);
     }
 
     #[test]

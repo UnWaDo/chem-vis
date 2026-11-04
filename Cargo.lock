@@ -1265,6 +1265,7 @@ version = "0.1.0"
 dependencies = [
  "android_logger",
  "eframe",
+ "jni-sys 0.3.1",
  "log",
  "molviz-ui",
  "winit",
@@ -1321,8 +1322,10 @@ name = "molviz-ui"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "glam",
  "log",
  "molviz-app",
+ "molviz-core",
  "molviz-render",
 ]
 

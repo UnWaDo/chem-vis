@@ -52,7 +52,8 @@ fn main() {
         let start = Instant::now();
         for _ in 0..FRAMES {
             viewer.camera.rotate(0.02, 0.01);
-            renderer.render(&device, &queue, &viewer.camera, SIZE, [24, 26, 32]);
+            let options = viewer.render_options(0.0, [24, 26, 32]);
+            renderer.render(&device, &queue, &viewer.camera, SIZE, &options);
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         }
         let frame = start.elapsed().as_secs_f64() * 1e3 / f64::from(FRAMES);

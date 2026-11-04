@@ -2,7 +2,7 @@
 //! Set MOLVIZ_RENDER_PNG to a folder to also write the pictures there.
 
 use glam::{Quat, Vec3};
-use molviz_render::{OrbitCamera, SceneData, SceneRenderer};
+use molviz_render::{OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData};
 
 const SIZE: (u32, u32) = (480, 360);
 const BACKGROUND: [u8; 3] = [24, 26, 32];
@@ -98,7 +98,13 @@ fn share_of_scene(pixels: &[[u8; 4]]) -> f32 {
 }
 
 fn render(gpu: &Gpu, renderer: &mut SceneRenderer, camera: &OrbitCamera) -> Vec<[u8; 4]> {
-    renderer.render(&gpu.device, &gpu.queue, camera, SIZE, BACKGROUND);
+    renderer.render(
+        &gpu.device,
+        &gpu.queue,
+        camera,
+        SIZE,
+        &RenderOptions::new(BACKGROUND),
+    );
     pixels(gpu, renderer)
 }
 
@@ -265,14 +271,85 @@ fn changing_positions_moves_atoms_and_bonds() {
 }
 
 #[test]
+fn vibration_moves_atoms_on_the_gpu_and_arrows_show_the_mode() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = SceneRenderer::new(&gpu.adapter, &gpu.device);
+    let positions = [[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+    renderer.set_scene(
+        &gpu.device,
+        SceneData {
+            positions: &positions,
+            radii: &[0.5, 0.5],
+            colors: &[[255, 0, 0, 255], [0, 0, 255, 255]],
+            bonds: &[[0, 1]],
+            bond_radius: 0.1,
+        },
+    );
+    // The red atom moves up, the blue one stays.
+    let mode = [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
+    renderer.set_vibration(
+        &gpu.device,
+        Some(VibrationData {
+            positions: &positions,
+            mode: &mode,
+        }),
+    );
+    let camera = camera(4.0);
+    let to_pixel = |point: Vec3| {
+        let ndc = camera.to_screen(point, SIZE.0 as f32 / SIZE.1 as f32);
+        (
+            ((ndc.x + 1.0) / 2.0 * SIZE.0 as f32) as u32,
+            ((1.0 - ndc.y) / 2.0 * SIZE.1 as f32) as u32,
+        )
+    };
+    let red = |p: [u8; 4]| p[0] > 100 && p[2] < 80 && p[1] < 80;
+    let draw = |renderer: &mut SceneRenderer, options: RenderOptions| {
+        renderer.render(&gpu.device, &gpu.queue, &camera, SIZE, &options);
+        pixels(&gpu, renderer)
+    };
+
+    let mut options = RenderOptions::new(BACKGROUND);
+    let rest = draw(&mut renderer, options);
+    let (x, y) = to_pixel(Vec3::new(-2.0, 0.0, 0.0));
+    assert!(red(at(&rest, x, y)));
+
+    options.displacement = 1.5;
+    let moved = draw(&mut renderer, options);
+    save("vibration.png", &moved);
+    assert!(!red(at(&moved, x, y)), "{:?}", at(&moved, x, y));
+    let (x, y) = to_pixel(Vec3::new(-2.0, 1.5, 0.0));
+    assert!(red(at(&moved, x, y)));
+
+    options.displacement = 0.0;
+    options.arrow_length = Some(1.5);
+    let arrows = draw(&mut renderer, options);
+    save("arrows.png", &arrows);
+    let (x, y) = to_pixel(Vec3::new(-2.0, 1.2, 0.0));
+    let arrow = at(&arrows, x, y);
+    assert!(
+        arrow[0] > 150 && arrow[1] > 100 && arrow[2] < 100,
+        "{arrow:?}"
+    );
+    // No arrow for the atom that does not move.
+    let (x, y) = to_pixel(Vec3::new(2.0, 1.2, 0.0));
+    assert!(is_background(at(&arrows, x, y)));
+
+    renderer.set_vibration(&gpu.device, None);
+    let still = draw(&mut renderer, options);
+    let (x, y) = to_pixel(Vec3::new(-2.0, 1.2, 0.0));
+    assert!(is_background(at(&still, x, y)));
+}
+
+#[test]
 fn resizing_replaces_the_target() {
     let Some(gpu) = gpu() else { return };
     let mut renderer = SceneRenderer::new(&gpu.adapter, &gpu.device);
     let camera = camera(3.0);
-    renderer.render(&gpu.device, &gpu.queue, &camera, (64, 32), BACKGROUND);
+    let options = RenderOptions::new(BACKGROUND);
+    renderer.render(&gpu.device, &gpu.queue, &camera, (64, 32), &options);
     assert_eq!(renderer.texture().unwrap().width(), 64);
-    renderer.render(&gpu.device, &gpu.queue, &camera, (32, 64), BACKGROUND);
+    renderer.render(&gpu.device, &gpu.queue, &camera, (32, 64), &options);
     assert_eq!(renderer.texture().unwrap().height(), 64);
-    renderer.render(&gpu.device, &gpu.queue, &camera, (0, 0), BACKGROUND);
+    renderer.render(&gpu.device, &gpu.queue, &camera, (0, 0), &options);
     assert_eq!(renderer.texture().unwrap().width(), 1);
 }

@@ -1,12 +1,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use molviz_ui::{MolvizApp, Startup};
+use molviz_ui::{Inbox, Incoming, MolvizApp, Startup};
 
 fn main() -> eframe::Result {
-    let startup = Startup {
+    let inbox = Inbox::default();
+    let picked = inbox.clone();
+    let mut startup = Startup {
         path: std::env::args_os().nth(1).map(Into::into),
-        pick_file: Some(Box::new(|| rfd::FileDialog::new().pick_file())),
+        pick_file: Some(Box::new(move || {
+            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                picked.push(Incoming::Open(path));
+            }
+        })),
+        inbox,
+        ..Default::default()
     };
+    // MOLVIZ_PHONE=left,top,right,bottom shows the phone layout with system bars of those sizes
+    // in pixels, to try it out without a phone.
+    if let Ok(insets) = std::env::var("MOLVIZ_PHONE") {
+        let mut sizes = insets.split(',').map(|s| s.trim().parse().unwrap_or(0.0));
+        let insets: [f32; 4] = std::array::from_fn(|_| sizes.next().unwrap_or(0.0));
+        startup.safe_area = Some(Box::new(move || insets));
+        startup.touch = true;
+    }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: molviz_ui::wgpu_options(),

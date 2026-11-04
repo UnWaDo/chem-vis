@@ -1,27 +1,56 @@
 //! The egui interface. Kept thin so that it can be replaced by a native one without touching the
 //! core.
 
+mod inbox;
+mod widgets;
+
 use std::path::PathBuf;
 
-use eframe::egui::{self, Color32, PointerButton, Rect, Sense, Vec2, pos2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, PointerButton, Rect, SafeAreaInsets, Sense, Vec2, pos2, vec2,
+};
 use eframe::egui_wgpu::{self, WgpuConfiguration, WgpuSetup};
-use molviz_app::{AtomStyle, Viewer};
-use molviz_render::SceneRenderer;
+use glam::Vec3;
+use molviz_app::{AtomStyle, Labels, Viewer};
+use molviz_core::{KCAL_PER_HARTREE, Section};
+use molviz_render::{OrbitCamera, SceneRenderer};
+
+pub use inbox::{Inbox, Incoming};
+use widgets::{centered, energy_plot, ir_spectrum, mode_label, play_button, section_labels};
 
 /// Radians per point of drag.
 const ROTATE_SPEED: f32 = 0.01;
 /// Zoom exponent per point of scroll.
 const SCROLL_ZOOM_SPEED: f32 = 0.002;
+/// Radians per second with an arrow key held.
+const KEY_ROTATE_SPEED: f32 = 1.6;
+/// Viewport heights per second with Ctrl and an arrow key held.
+const KEY_PAN_SPEED: f32 = 0.6;
+/// Zoom exponent per second with + or − held.
+const KEY_ZOOM_SPEED: f32 = 1.2;
 const BACKGROUND_DARK: [u8; 3] = [24, 26, 32];
 const BACKGROUND_LIGHT: [u8; 3] = [244, 244, 246];
+const PLAYBACK_RATES: [f64; 5] = [2.0, 5.0, 10.0, 20.0, 30.0];
+const DEFAULT_RATE: f64 = 10.0;
+/// From this width, in points, sections and modes go to a side panel.
+const WIDE_LAYOUT: f32 = 900.0;
+/// More labels than this would hide the molecule and slow drawing down.
+const MAX_LABELS: usize = 3000;
 
 /// What the platform shell provides.
 #[derive(Default)]
 pub struct Startup {
     /// A file to open instead of the demo molecule.
     pub path: Option<PathBuf>,
-    /// Shows a file picker, on platforms that have one yet.
-    pub pick_file: Option<Box<dyn FnMut() -> Option<PathBuf>>>,
+    /// Shows a file picker, on platforms that have one. What is picked arrives in `inbox`, at
+    /// once or later.
+    pub pick_file: Option<Box<dyn FnMut()>>,
+    pub inbox: Inbox,
+    /// How much of the window is under system bars and cutouts, in physical pixels: left, top,
+    /// right, bottom.
+    pub safe_area: Option<Box<dyn Fn() -> [f32; 4]>>,
+    /// Controls sized for fingers, and the toolbar at the bottom, within reach of a thumb.
+    pub touch: bool,
 }
 
 /// The wgpu settings the renderer expects; `WGPU_BACKEND` overrides the choice of backend.
@@ -33,12 +62,50 @@ pub fn wgpu_options() -> WgpuConfiguration {
     options
 }
 
+/// What a click in the list of sections chose, so that a drawer knows whether to close.
+enum Picked {
+    Nothing,
+    /// Frames to look at.
+    Frames,
+    /// A set of modes, to choose one from next.
+    Modes,
+    Mode,
+}
+
+/// How the toolbar gets at the sections.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SectionsAccess {
+    None,
+    /// Shows or hides the side panel.
+    PanelToggle,
+    /// Opens the drawer.
+    Drawer,
+}
+
+struct Player {
+    playing: bool,
+    /// Frames per second.
+    rate: f64,
+    /// When to show the next frame, in egui time.
+    next_step: f64,
+}
+
 pub struct MolvizApp {
     viewer: Viewer,
     renderer: SceneRenderer,
     /// The renderer's texture as egui knows it, with the size it had when registered.
     texture: Option<(egui::TextureId, (u32, u32))>,
-    pick_file: Option<Box<dyn FnMut() -> Option<PathBuf>>>,
+    pick_file: Option<Box<dyn FnMut()>>,
+    inbox: Inbox,
+    safe_area: Option<Box<dyn Fn() -> [f32; 4]>>,
+    touch: bool,
+    player: Player,
+    /// The side panel of a wide window, which the user may hide.
+    side_panel: bool,
+    /// The drawer that stands in for it elsewhere.
+    drawer: bool,
+    /// The window with the IR spectrum of the modes looked at.
+    spectrum: bool,
 }
 
 impl MolvizApp {
@@ -52,58 +119,414 @@ impl MolvizApp {
             Some(path) => viewer.open_path(path),
             None => viewer.open_demo(),
         }
+        startup.inbox.attach(&context.egui_ctx);
+        if startup.touch {
+            context.egui_ctx.all_styles_mut(|style| {
+                let spacing = &mut style.spacing;
+                spacing.interact_size = vec2(44.0, 34.0);
+                spacing.button_padding = vec2(12.0, 7.0);
+                spacing.item_spacing = vec2(10.0, 8.0);
+                spacing.slider_rail_height = 6.0;
+                spacing.icon_width = 22.0;
+                spacing.icon_width_inner = 14.0;
+            });
+        }
         Ok(Self {
             viewer,
             renderer: SceneRenderer::new(&render_state.adapter, &render_state.device),
             texture: None,
             pick_file: startup.pick_file,
+            inbox: startup.inbox,
+            safe_area: startup.safe_area,
+            touch: startup.touch,
+            player: Player {
+                playing: false,
+                rate: DEFAULT_RATE,
+                next_step: 0.0,
+            },
+            side_panel: true,
+            drawer: false,
+            spectrum: false,
         })
     }
 
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            let pick = self.pick_file.as_mut();
-            if let Some(pick) = pick
-                && ui.button("Open…").clicked()
-                && let Some(path) = pick()
-            {
-                self.viewer.open_path(&path);
+    fn open_incoming(&mut self) {
+        for item in self.inbox.take() {
+            match item {
+                Incoming::Open(path) => {
+                    self.viewer.open_path(&path);
+                    self.player.playing = false;
+                }
+                Incoming::Failed(message) => self.viewer.error = Some(message),
             }
-
-            let mut style = self.viewer.style();
-            egui::ComboBox::from_id_salt("style")
-                .selected_text(style.label())
-                .show_ui(ui, |ui| {
-                    for option in AtomStyle::ALL {
-                        ui.selectable_value(&mut style, option, option.label());
-                    }
-                });
-            self.viewer.set_style(style);
-
-            if ui.button("Fit").clicked() {
-                self.viewer.reset_view();
-            }
-            if let Some(name) = self.viewer.name() {
-                ui.label(format!(
-                    "{name}: {} atoms, {} bonds",
-                    self.viewer.num_atoms(),
-                    self.viewer.num_bonds()
-                ));
-            }
-        });
-        if let Some(error) = &self.viewer.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
 
-    fn frame_bar(&mut self, ui: &mut egui::Ui) {
-        let mut frame = self.viewer.frame();
-        ui.horizontal(|ui| {
-            let last = self.viewer.num_frames() - 1;
-            ui.spacing_mut().slider_width = (ui.available_width() - 90.0).max(60.0);
-            ui.add(egui::Slider::new(&mut frame, 0..=last).text("frame"));
+    fn toolbar(&mut self, ui: &mut egui::Ui, sections: SectionsAccess) {
+        let summary = self.viewer.name().map(|name| {
+            format!(
+                "{name}: {} atoms, {} bonds",
+                self.viewer.num_atoms(),
+                self.viewer.num_bonds()
+            )
         });
-        self.viewer.set_frame(frame);
+        // A phone has room for half of it in a row, and for the summary in a row of its own.
+        if self.touch {
+            centered(ui, "toolbar", |ui| self.file_buttons(ui, sections));
+            centered(ui, "toolbar 2", |ui| self.view_buttons(ui));
+        } else {
+            centered(ui, "toolbar", |ui| {
+                self.file_buttons(ui, sections);
+                self.view_buttons(ui);
+                if let Some(summary) = &summary {
+                    ui.label(summary);
+                }
+            });
+        }
+        ui.vertical_centered(|ui| {
+            if let (true, Some(summary)) = (self.touch, &summary) {
+                ui.label(summary);
+            }
+            if let Some(error) = &self.viewer.error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+    }
+
+    /// The way to the sections, opening a file and the style.
+    fn file_buttons(&mut self, ui: &mut egui::Ui, sections: SectionsAccess) {
+        match sections {
+            SectionsAccess::PanelToggle => {
+                ui.toggle_value(&mut self.side_panel, "Panel")
+                    .on_hover_text("Sections and modes at the side");
+            }
+            SectionsAccess::Drawer => {
+                if ui.button("Sections").clicked() {
+                    self.drawer = true;
+                }
+            }
+            SectionsAccess::None => {}
+        }
+        if let Some(pick) = self.pick_file.as_mut()
+            && ui.button("Open…").clicked()
+        {
+            pick();
+        }
+        let mut style = self.viewer.style();
+        egui::ComboBox::from_id_salt("style")
+            .selected_text(style.label())
+            .show_ui(ui, |ui| {
+                for option in AtomStyle::ALL {
+                    ui.selectable_value(&mut style, option, option.label());
+                }
+            });
+        self.viewer.set_style(style);
+    }
+
+    fn view_buttons(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Fit").on_hover_text("Space").clicked() {
+            self.viewer.reset_view();
+        }
+        ui.menu_button("View", |ui| self.view_menu(ui));
+        ui.menu_button("Tools", |ui| self.tools_menu(ui));
+    }
+
+    /// Choosing the labels shown takes the old ones away; choosing them again hides them.
+    fn view_menu(&mut self, ui: &mut egui::Ui) {
+        for choice in Labels::CHOICES {
+            let on = self.viewer.labels == choice;
+            if ui.selectable_label(on, choice.label()).clicked() {
+                self.viewer.labels = if on { Labels::None } else { choice };
+                ui.close();
+            }
+        }
+    }
+
+    fn tools_menu(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button("Rebond")
+            .on_hover_text("Find the bonds again from covalent radii, for the geometry shown")
+            .clicked()
+        {
+            self.viewer.rebond();
+            ui.close();
+        }
+        let mut auto = self.viewer.auto_rebond();
+        if ui
+            .checkbox(&mut auto, "Rebond every frame")
+            .on_hover_text("For scans and trajectories in which bonds form and break")
+            .changed()
+        {
+            self.viewer.set_auto_rebond(auto);
+        }
+        ui.separator();
+        if ui
+            .checkbox(&mut self.spectrum, "IR spectrum")
+            .on_hover_text("Of the set of frequencies looked at")
+            .changed()
+        {
+            ui.close();
+        }
+    }
+
+    /// The IR spectrum in a window of its own; a click on a line animates that mode.
+    fn spectrum_window(&mut self, ui: &egui::Ui) {
+        if !self.spectrum {
+            return;
+        }
+        let context = ui.ctx().clone();
+        let content = context.content_rect();
+        let width = (content.width() - 24.0).min(620.0);
+        let mut open = true;
+        let mut picked = None;
+        egui::Window::new("IR spectrum")
+            .open(&mut open)
+            .default_size([width, 300.0])
+            .default_pos(content.left_top() + vec2(12.0, 60.0))
+            .resizable(true)
+            .constrain_to(content)
+            .show(&context, |ui| match self.viewer.vibrations() {
+                Some(vibrations) => {
+                    let size = ui.available_size().max(vec2(240.0, 160.0));
+                    picked = ir_spectrum(ui, &vibrations.modes, self.viewer.mode(), size);
+                }
+                None => {
+                    ui.label("Choose a set of frequencies among the sections.");
+                }
+            });
+        self.spectrum = open;
+        if let Some(mode) = picked {
+            self.viewer.set_mode(Some(mode));
+        }
+    }
+
+    /// The side panel of a wide window, with a button to hide it.
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong("Sections");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("«")
+                    .on_hover_text("Hide the panel")
+                    .clicked()
+                {
+                    self.side_panel = false;
+                }
+            });
+        });
+        self.section_list(ui);
+    }
+
+    /// The side panel as a drawer over the scene, for phones and narrow windows. A tap beside it,
+    /// Escape, or choosing a mode or frames closes it.
+    fn drawer(&mut self, ui: &egui::Ui) {
+        let context = ui.ctx().clone();
+        let shown = context.animate_bool_with_time(egui::Id::unique("drawer"), self.drawer, 0.18);
+        if shown == 0.0 {
+            return;
+        }
+        if context.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.drawer = false;
+        }
+        let content = context.content_rect();
+        let width = (content.width() * 0.85).min(if self.touch { 380.0 } else { 340.0 });
+
+        egui::Area::new(egui::Id::unique("drawer shade"))
+            .order(egui::Order::Middle)
+            .fixed_pos(content.left_top())
+            .show(&context, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(content.size(), Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_black_alpha((110.0 * shown) as u8),
+                );
+                if response.clicked() {
+                    self.drawer = false;
+                }
+            });
+        egui::Area::new(egui::Id::unique("drawer"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(content.left_top() + vec2(-width * (1.0 - shown), 0.0))
+            .show(&context, |ui| {
+                egui::Frame::side_top_panel(ui.style()).show(ui, |ui| {
+                    ui.set_min_size(vec2(width, content.height()));
+                    ui.set_max_size(vec2(width, content.height()));
+                    ui.horizontal(|ui| {
+                        ui.strong("Sections");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("×").clicked() {
+                                self.drawer = false;
+                            }
+                        });
+                    });
+                    match self.section_list(ui) {
+                        Picked::Mode | Picked::Frames => self.drawer = false,
+                        Picked::Nothing | Picked::Modes => {}
+                    }
+                });
+            });
+    }
+
+    /// The sections and, for a set of modes, the modes; returns what was picked.
+    fn section_list(&mut self, ui: &mut egui::Ui) -> Picked {
+        let mut picked = Picked::Nothing;
+        let labels = section_labels(self.viewer.sections());
+        let current = self.viewer.section();
+        let mut chosen = None;
+        egui::ScrollArea::vertical()
+            .id_salt("sections")
+            .max_height(ui.available_height() * 0.4)
+            .show(ui, |ui| {
+                for (index, label) in labels.iter().enumerate() {
+                    if ui.selectable_label(current == Some(index), label).clicked() {
+                        chosen = Some(index);
+                    }
+                }
+            });
+        if let Some(index) = chosen {
+            self.choose_section(index);
+            picked = if self.viewer.vibrations().is_some() {
+                Picked::Modes
+            } else {
+                Picked::Frames
+            };
+        }
+
+        let Some(vibrations) = self.viewer.vibrations() else {
+            return picked;
+        };
+        let modes: Vec<String> = vibrations.modes.iter().map(mode_label).collect();
+        ui.separator();
+        ui.strong("Modes");
+        let mut mode = self.viewer.mode();
+        egui::ScrollArea::vertical()
+            .id_salt("modes")
+            .show(ui, |ui| {
+                ui.selectable_value(&mut mode, None, "No vibration");
+                for (index, label) in modes.iter().enumerate() {
+                    ui.selectable_value(&mut mode, Some(index), label);
+                }
+            });
+        if mode != self.viewer.mode() {
+            self.viewer.set_mode(mode);
+            picked = Picked::Mode;
+        }
+        picked
+    }
+
+    fn choose_section(&mut self, index: usize) {
+        self.viewer.set_section(index);
+        self.player.playing = false;
+    }
+
+    /// What goes with the section looked at: the plot and the player for frames, the settings of
+    /// the animation for modes.
+    fn bottom_bar(&mut self, ui: &mut egui::Ui) {
+        if self.viewer.vibrations().is_some() {
+            self.animation_settings(ui);
+        }
+        if self
+            .viewer
+            .frames_in_view()
+            .is_some_and(|set| set.frames.len() > 1)
+        {
+            self.player(ui);
+        }
+    }
+
+    fn animation_settings(&mut self, ui: &mut egui::Ui) {
+        let viewer = &mut self.viewer;
+        const VECTORS: &str = "Show displacement vectors";
+        // A phone has room for one thing a row.
+        if self.touch {
+            centered(ui, "vectors", |ui| {
+                ui.checkbox(&mut viewer.show_arrows, VECTORS)
+            });
+            centered(ui, "amplitude", |ui| {
+                ui.add(amplitude_slider(&mut viewer.amplitude))
+            });
+            centered(ui, "period", |ui| ui.add(period_slider(&mut viewer.period)));
+        } else {
+            centered(ui, "animation", |ui| {
+                ui.checkbox(&mut viewer.show_arrows, VECTORS);
+                ui.add(amplitude_slider(&mut viewer.amplitude));
+                ui.add(period_slider(&mut viewer.period));
+            });
+        }
+    }
+
+    /// The energy plot and the slider over the frames in view.
+    fn player(&mut self, ui: &mut egui::Ui) {
+        let Some(set) = self.viewer.frames_in_view() else {
+            return;
+        };
+        let frames = set.frames.clone();
+        let position = frames.iter().position(|&f| f == self.viewer.frame());
+        let time = ui.input(|input| input.time);
+        if self.player.playing && time >= self.player.next_step {
+            let next = position.map_or(0, |p| (p + 1) % frames.len());
+            self.viewer.set_frame(frames[next]);
+            self.player.next_step = time + 1.0 / self.player.rate;
+        }
+        if self.player.playing {
+            let wait = (self.player.next_step - time).max(0.0);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        }
+        let position = frames.iter().position(|&f| f == self.viewer.frame());
+
+        let height = if self.touch { 76.0 } else { 60.0 };
+        let energies: Option<Vec<f64>> = self
+            .viewer
+            .energies()
+            .map(|all| frames.iter().map(|&f| all[f]).collect());
+        if let Some(energies) = energies.filter(|e| e.iter().any(|v| v.is_finite()))
+            && let Some(picked) = energy_plot(ui, &energies, position, height)
+        {
+            self.viewer.set_frame(frames[picked]);
+            self.player.playing = false;
+        }
+
+        // Wide enough to pick any frame, not so wide that the row stops looking like one.
+        let slider_width = (ui.available_width() - 200.0).clamp(60.0, 900.0);
+        let count = frames.len();
+        centered(ui, "player", |ui| {
+            if play_button(ui, self.player.playing)
+                .on_hover_text("Play the frames")
+                .clicked()
+            {
+                self.player.playing = !self.player.playing;
+                self.player.next_step = time;
+            }
+            egui::ComboBox::from_id_salt("rate")
+                .width(if self.touch { 64.0 } else { 52.0 })
+                .selected_text(format!("{}/s", self.player.rate))
+                .show_ui(ui, |ui| {
+                    for rate in PLAYBACK_RATES {
+                        ui.selectable_value(&mut self.player.rate, rate, format!("{rate}/s"));
+                    }
+                });
+
+            let mut shown = position.map_or(1, |p| p + 1);
+            ui.spacing_mut().slider_width = slider_width;
+            let slider = egui::Slider::new(&mut shown, 1..=count).suffix(format!(" / {count}"));
+            if ui.add(slider).changed() {
+                self.viewer.set_frame(frames[shown - 1]);
+                self.player.playing = false;
+            }
+        });
+        if let Some(energy) = self.viewer.energy() {
+            let lowest = energies_lowest(self.viewer.energies(), &frames);
+            ui.vertical_centered(|ui| {
+                ui.label(format!(
+                    "E = {energy:.6} Eh   ΔE = {:.2} kcal/mol",
+                    (energy - lowest) * KCAL_PER_HARTREE
+                ))
+            });
+        }
     }
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -119,23 +542,56 @@ impl MolvizApp {
             (rect.height() * scale).round().max(1.0) as u32,
         );
         let (device, queue) = (&render_state.device, &render_state.queue);
-        self.viewer.sync(
-            &mut self.renderer,
-            device,
-            queue,
-            size.0 as f32 / size.1 as f32,
-        );
-        let background = if ui.visuals().dark_mode {
-            BACKGROUND_DARK
-        } else {
-            BACKGROUND_LIGHT
-        };
+        let aspect = size.0 as f32 / size.1 as f32;
+        self.viewer.sync(&mut self.renderer, device, queue, aspect);
+        let time = ui.input(|input| input.time);
+        let options = self.viewer.render_options(time, background(ui));
         self.renderer
-            .render(device, queue, &self.viewer.camera, size, background);
+            .render(device, queue, &self.viewer.camera, size, &options);
+        if self.viewer.is_animating() {
+            ui.ctx().request_repaint();
+        }
 
         if let Some(id) = self.egui_texture(render_state, size) {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter().image(id, rect, uv, Color32::WHITE);
+        }
+        self.draw_labels(ui, rect, time, options.background);
+    }
+
+    fn draw_labels(&self, ui: &egui::Ui, rect: Rect, time: f64, background: [u8; 3]) {
+        let labels = self.viewer.labels;
+        let elements = self.viewer.elements();
+        if labels == Labels::None || elements.len() > MAX_LABELS {
+            return;
+        }
+        let light = background.iter().map(|&c| u32::from(c)).sum::<u32>() > 3 * 128;
+        let (text, shadow) = if light {
+            (Color32::from_gray(20), Color32::from_white_alpha(200))
+        } else {
+            (Color32::from_gray(240), Color32::from_black_alpha(200))
+        };
+        let font = FontId::proportional(if self.touch { 14.0 } else { 13.0 });
+        let painter = ui.painter_at(rect);
+        let positions = self.viewer.displayed_positions(time);
+        let camera = &self.viewer.camera;
+        for (index, (&element, &position)) in elements.iter().zip(&positions).enumerate() {
+            let (Some(label), Some(at)) = (
+                labels.text(index, element),
+                screen_point(camera, position, rect),
+            ) else {
+                continue;
+            };
+            for offset in [vec2(1.0, 1.0), vec2(-1.0, -1.0)] {
+                painter.text(
+                    at + offset,
+                    Align2::CENTER_CENTER,
+                    &label,
+                    font.clone(),
+                    shadow,
+                );
+            }
+            painter.text(at, Align2::CENTER_CENTER, &label, font.clone(), text);
         }
     }
 
@@ -195,26 +651,246 @@ impl MolvizApp {
                 ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
             camera.zoom((scroll * SCROLL_ZOOM_SPEED).exp() * pinch);
         }
-        if response.double_clicked() {
+        let free_keys = ui.memory(|memory| memory.focused().is_none());
+        let space = free_keys && ui.input(|input| input.key_pressed(egui::Key::Space));
+        if response.double_clicked() || space {
             self.viewer.reset_view();
+        }
+        if !self.touch && move_by_keys(ui, &mut self.viewer.camera, rect.height()) {
+            ui.ctx().request_repaint();
         }
     }
 }
 
+/// How far the atom that moves most swings.
+fn amplitude_slider(amplitude: &mut f32) -> egui::Slider<'_> {
+    egui::Slider::new(amplitude, 0.0..=1.0)
+        .text("amplitude, Å")
+        .fixed_decimals(2)
+}
+
+/// One swing, there and back, on screen.
+fn period_slider(period: &mut f64) -> egui::Slider<'_> {
+    egui::Slider::new(period, 0.2..=5.0)
+        .logarithmic(true)
+        .text("period, s")
+        .fixed_decimals(1)
+}
+
+/// The lowest energy among `frames`.
+fn energies_lowest(energies: Option<&[f64]>, frames: &[usize]) -> f64 {
+    let Some(energies) = energies else {
+        return f64::NAN;
+    };
+    frames
+        .iter()
+        .map(|&f| energies[f])
+        .filter(|e| e.is_finite())
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Where a point is on screen, or `None` behind the camera or outside the viewport.
+fn screen_point(camera: &OrbitCamera, point: Vec3, rect: Rect) -> Option<egui::Pos2> {
+    let aspect = rect.width() / rect.height();
+    let clip = camera.projection(aspect) * camera.view() * point.extend(1.0);
+    if clip.w <= 0.0 {
+        return None;
+    }
+    let (x, y) = (clip.x / clip.w, clip.y / clip.w);
+    if x.abs() > 1.05 || y.abs() > 1.05 {
+        return None;
+    }
+    Some(pos2(
+        rect.left() + (x + 1.0) / 2.0 * rect.width(),
+        rect.top() + (1.0 - y) / 2.0 * rect.height(),
+    ))
+}
+
+/// Arrows rotate, Ctrl and arrows move, + and − zoom, while the keys are held. Not while a widget
+/// has the focus: then the arrows are its own. Returns whether the camera moved.
+fn move_by_keys(ui: &egui::Ui, camera: &mut OrbitCamera, height: f32) -> bool {
+    if ui.memory(|memory| memory.focused().is_some()) {
+        return false;
+    }
+    let (dt, command, [left, right, up, down, zoom_in, zoom_out]) = ui.input(|input| {
+        let held = |keys: &[egui::Key]| keys.iter().any(|&key| input.key_down(key));
+        (
+            input.stable_dt.min(0.1),
+            input.modifiers.command,
+            [
+                held(&[egui::Key::ArrowLeft]),
+                held(&[egui::Key::ArrowRight]),
+                held(&[egui::Key::ArrowUp]),
+                held(&[egui::Key::ArrowDown]),
+                held(&[egui::Key::Plus, egui::Key::Equals]),
+                held(&[egui::Key::Minus]),
+            ],
+        )
+    });
+    let axis = |negative: bool, positive: bool| f32::from(positive) - f32::from(negative);
+    let (x, y, z) = (axis(left, right), axis(up, down), axis(zoom_out, zoom_in));
+    if x == 0.0 && y == 0.0 && z == 0.0 {
+        return false;
+    }
+    if command {
+        let step = KEY_PAN_SPEED * height * dt;
+        camera.pan(x * step, y * step, height);
+    } else {
+        camera.rotate(x * KEY_ROTATE_SPEED * dt, y * KEY_ROTATE_SPEED * dt);
+    }
+    camera.zoom((z * KEY_ZOOM_SPEED * dt).exp());
+    true
+}
+
 impl eframe::App for MolvizApp {
+    fn raw_input_hook(&mut self, context: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(safe_area) = &self.safe_area {
+            let [left, top, right, bottom] = safe_area().map(|px| px / context.pixels_per_point());
+            raw_input.safe_area_insets = Some(SafeAreaInsets(egui::epaint::MarginF32 {
+                left,
+                right,
+                top,
+                bottom,
+            }));
+        }
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        // What shows under the system bars is the background of the scene.
+        let [r, g, b] = self
+            .viewer
+            .style()
+            .background()
+            .unwrap_or(if visuals.dark_mode {
+                BACKGROUND_DARK
+            } else {
+                BACKGROUND_LIGHT
+            });
+        Color32::from_rgb(r, g, b).to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let dropped =
             ui.input(|input| input.raw.dropped_files.first().map(|f| f.path().to_owned()));
         if let Some(path) = dropped {
-            self.viewer.open_path(&path);
+            self.inbox.push(Incoming::Open(path));
         }
+        self.open_incoming();
 
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        if self.viewer.num_frames() > 1 {
-            egui::Panel::bottom("frames").show(ui, |ui| self.frame_bar(ui));
+        // The root Ui covers the parts under system bars too; the app keeps out of them, and the
+        // clear colour fills them with the background of the scene.
+        let content = ui.ctx().content_rect();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+            self.layout(ui, frame)
+        });
+    }
+}
+
+impl MolvizApp {
+    /// Whether there is anything to choose between: several sections, or modes.
+    fn has_choices(&self) -> bool {
+        let sections = self.viewer.sections();
+        sections.len() > 1 || sections.iter().any(|s| matches!(s, Section::Vibrations(_)))
+    }
+
+    fn layout(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        // A wide window has a side panel; a phone and a narrow window a drawer instead. Either is
+        // only worth it with something to choose from.
+        let access = match (self.has_choices(), ui.available_width() >= WIDE_LAYOUT) {
+            (false, _) => SectionsAccess::None,
+            (true, true) if !self.touch => SectionsAccess::PanelToggle,
+            (true, _) => SectionsAccess::Drawer,
+        };
+        if access != SectionsAccess::Drawer {
+            self.drawer = false;
+        }
+        // Panels shown first are nearer the edge of the window.
+        if self.touch {
+            egui::Panel::bottom("toolbar").show(ui, |ui| self.toolbar(ui, access));
+        } else {
+            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui, access));
+        }
+        if access == SectionsAccess::PanelToggle && self.side_panel {
+            egui::Panel::left("sections")
+                .resizable(true)
+                .default_size(300.0)
+                .size_range(180.0..=640.0)
+                .show(ui, |ui| self.side_panel(ui));
+        }
+        if !self.viewer.sections().is_empty() {
+            egui::Panel::bottom("context").show(ui, |ui| self.bottom_bar(ui));
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
+        self.spectrum_window(ui);
+        if access == SectionsAccess::Drawer {
+            self.drawer(ui);
+        }
+    }
+}
+
+fn background(ui: &egui::Ui) -> [u8; 3] {
+    if ui.visuals().dark_mode {
+        BACKGROUND_DARK
+    } else {
+        BACKGROUND_LIGHT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Moves a camera with `key` held, and `modifiers`, for a few frames.
+    fn keys(key: egui::Key, modifiers: egui::Modifiers) -> OrbitCamera {
+        let context = egui::Context::default();
+        let mut camera = OrbitCamera::default();
+        for frame in 0..3 {
+            let mut input = egui::RawInput::default();
+            if frame == 0 {
+                input.events.push(egui::Event::ModifiersChanged(modifiers));
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            context
+                .run_ui(input, |ui| {
+                    move_by_keys(ui, &mut camera, 600.0);
+                })
+                .drop_without_applying_deltas();
+        }
+        camera
+    }
+
+    #[test]
+    fn arrows_rotate_and_ctrl_arrows_move() {
+        let still = OrbitCamera::default();
+        let turned = keys(egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_ne!(turned.rotation, still.rotation);
+        assert_eq!(turned.target, still.target);
+
+        let moved = keys(egui::Key::ArrowRight, egui::Modifiers::COMMAND);
+        assert_eq!(moved.rotation, still.rotation);
+        // The scene follows the arrow, so the target goes the other way.
+        assert!(moved.target.x < 0.0, "{:?}", moved.target);
+
+        let zoomed = keys(egui::Key::Plus, egui::Modifiers::NONE);
+        assert!(zoomed.distance < still.distance);
+    }
+
+    #[test]
+    fn points_behind_the_camera_get_no_label() {
+        let mut camera = OrbitCamera::default();
+        camera.fit(Vec3::ZERO, 2.0, 1.0);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 100.0));
+        let center = screen_point(&camera, Vec3::ZERO, rect).unwrap();
+        assert!((center - pos2(50.0, 50.0)).length() < 0.5);
+        let behind = Vec3::new(0.0, 0.0, camera.distance + 1.0);
+        assert!(screen_point(&camera, behind, rect).is_none());
     }
 }
