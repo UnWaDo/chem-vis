@@ -6,6 +6,8 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.view.View;
 import android.view.WindowInsets;
@@ -14,10 +16,11 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayDeque;
 
 /**
- * The Rust app with what NativeActivity cannot do from native code: files from other apps and the
- * system picker, and the sizes of the system bars the window is drawn under.
+ * The Rust app with what NativeActivity cannot do from native code: files from other apps, the
+ * system pickers of files and folders, and the sizes of the system bars the window is drawn under.
  */
 public class MainActivity extends NativeActivity {
     static {
@@ -26,12 +29,19 @@ public class MainActivity extends NativeActivity {
     }
 
     private static final int PICK_FILE = 1;
+    private static final int PICK_FOLDER = 2;
+    /** A larger tree is listed in part, so that the app stays usable. */
+    private static final int MAX_FILES = 20000;
+    private static final int MAX_DEPTH = 12;
 
     private static native void onInsets(int left, int top, int right, int bottom);
 
     private static native void onFileReady(String path);
 
     private static native void onFileFailed(String message);
+
+    /** A folder as lines of document id, path, size and date, separated by tabs. */
+    private static native void onFolderListed(String treeUri, String name, String listing);
 
     @Override
     protected void onCreate(Bundle state) {
@@ -76,12 +86,99 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /** Called from Rust for opening a folder as a project. */
+    public void pickFolder() {
+        runOnUiThread(() -> {
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_FOLDER);
+            } catch (Exception e) {
+                onFileFailed("No folder picker: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Called from Rust for a recent folder, which keeps the permission given when picked. */
+    public void reopenFolder(String treeUri) {
+        listFolder(Uri.parse(treeUri));
+    }
+
+    /** Called from Rust: a file of a listed folder, as a descriptor the caller then owns. */
+    public int openDocument(String treeUri, String documentId) {
+        Uri uri = DocumentsContract.buildDocumentUriUsingTree(Uri.parse(treeUri), documentId);
+        try {
+            ParcelFileDescriptor descriptor = getContentResolver().openFileDescriptor(uri, "r");
+            return descriptor == null ? -1 : descriptor.detachFd();
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == PICK_FILE && result == RESULT_OK && data != null && data.getData() != null) {
-            copyAndOpen(data.getData());
+        if (result != RESULT_OK || data == null || data.getData() == null) {
+            return;
         }
+        if (request == PICK_FILE) {
+            copyAndOpen(data.getData());
+        } else if (request == PICK_FOLDER) {
+            Uri tree = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception e) {
+                // Without it the folder works until the app closes.
+            }
+            listFolder(tree);
+        }
+    }
+
+    /** Lists a tree breadth first on a thread of its own, since a provider may be slow. */
+    private void listFolder(Uri tree) {
+        new Thread(() -> {
+            try {
+                String root = DocumentsContract.getTreeDocumentId(tree);
+                StringBuilder listing = new StringBuilder();
+                ArrayDeque<String[]> folders = new ArrayDeque<>();
+                folders.add(new String[] {root, "", "0"});
+                int files = 0;
+                String[] columns = {
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                };
+                while (!folders.isEmpty() && files < MAX_FILES) {
+                    String[] folder = folders.poll();
+                    int depth = Integer.parseInt(folder[2]);
+                    Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, folder[0]);
+                    try (Cursor cursor = getContentResolver().query(children, columns, null, null, null)) {
+                        while (cursor != null && cursor.moveToNext() && files < MAX_FILES) {
+                            String id = cursor.getString(0);
+                            String name = cursor.getString(1);
+                            if (id == null || name == null || name.contains("\t") || name.contains("\n")) {
+                                continue;
+                            }
+                            String path = folder[1].isEmpty() ? name : folder[1] + "/" + name;
+                            if (DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(2))) {
+                                if (depth < MAX_DEPTH && !name.startsWith(".")) {
+                                    folders.add(new String[] {id, path, Integer.toString(depth + 1)});
+                                }
+                                continue;
+                            }
+                            listing.append(id).append('\t').append(path).append('\t')
+                                    .append(cursor.getLong(3)).append('\t')
+                                    .append(cursor.getLong(4) / 1000).append('\n');
+                            files++;
+                        }
+                    }
+                }
+                onFolderListed(tree.toString(), displayName(DocumentsContract.buildDocumentUriUsingTree(tree, root)), listing.toString());
+            } catch (Exception e) {
+                onFileFailed("The folder could not be read: " + e.getMessage());
+            }
+        }).start();
     }
 
     @SuppressWarnings("deprecation")

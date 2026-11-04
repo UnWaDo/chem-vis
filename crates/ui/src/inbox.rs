@@ -2,11 +2,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use eframe::egui;
+use molviz_vfs::Vfs;
 
 /// Something for the app to open, from a picker, another app or the system.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Incoming {
+    /// A file, or a folder or an archive as a project, of the local file system.
     Open(PathBuf),
+    /// A project in a source of the platform's own, as a folder that Android grants access to.
+    Project {
+        name: String,
+        /// What reopens it later, as a URI.
+        key: String,
+        vfs: Box<dyn Vfs>,
+    },
     /// The file could not be got at, for the user to read.
     Failed(String),
 }
@@ -63,10 +71,9 @@ mod tests {
         let other = inbox.clone();
         other.push(Incoming::Open("a.xyz".into()));
         other.push(Incoming::Failed("b".into()));
-        assert_eq!(
-            inbox.take(),
-            [Incoming::Open("a.xyz".into()), Incoming::Failed("b".into())]
-        );
+        let items = inbox.take();
+        assert!(matches!(&items[0], Incoming::Open(path) if path.as_os_str() == "a.xyz"));
+        assert!(matches!(&items[1], Incoming::Failed(message) if message == "b"));
         assert!(inbox.take().is_empty());
     }
 }

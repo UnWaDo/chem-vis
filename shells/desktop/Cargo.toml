@@ -11,4 +11,5 @@ path = "src/main.rs"
 [dependencies]
 eframe = { workspace = true, features = ["wayland", "x11"] }
 molviz-ui.workspace = true
+dirs = "7"
 rfd = "0.17"

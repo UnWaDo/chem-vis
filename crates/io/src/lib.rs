@@ -8,6 +8,7 @@ mod lammps;
 mod openmm;
 mod orca;
 mod pdb;
+pub mod project;
 mod steps;
 mod text;
 mod xyz;

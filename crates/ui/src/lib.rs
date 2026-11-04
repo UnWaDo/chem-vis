@@ -37,6 +37,13 @@ const WIDE_LAYOUT: f32 = 900.0;
 /// More labels than this would hide the molecule and slow drawing down.
 const MAX_LABELS: usize = 3000;
 
+/// How much of the window is under system bars and cutouts, in physical pixels: left, top, right,
+/// bottom.
+pub type SafeArea = Box<dyn Fn() -> [f32; 4]>;
+
+/// Opens again a recent project of the platform's own sources, by its URI.
+pub type Reopen = Box<dyn FnMut(&str)>;
+
 /// What the platform shell provides.
 #[derive(Default)]
 pub struct Startup {
@@ -45,10 +52,16 @@ pub struct Startup {
     /// Shows a file picker, on platforms that have one. What is picked arrives in `inbox`, at
     /// once or later.
     pub pick_file: Option<Box<dyn FnMut()>>,
+    /// Shows a folder picker, for a project; what is picked arrives in `inbox`.
+    pub pick_folder: Option<Box<dyn FnMut()>>,
+    /// Opens again a recent project of the platform's own sources, by its URI.
+    pub reopen: Option<Reopen>,
     pub inbox: Inbox,
+    /// Where settings, recent files and project indexes are kept.
+    pub data_dir: Option<PathBuf>,
     /// How much of the window is under system bars and cutouts, in physical pixels: left, top,
     /// right, bottom.
-    pub safe_area: Option<Box<dyn Fn() -> [f32; 4]>>,
+    pub safe_area: Option<SafeArea>,
     /// Controls sized for fingers, and the toolbar at the bottom, within reach of a thumb.
     pub touch: bool,
 }
@@ -96,8 +109,10 @@ pub struct MolvizApp {
     /// The renderer's texture as egui knows it, with the size it had when registered.
     texture: Option<(egui::TextureId, (u32, u32))>,
     pick_file: Option<Box<dyn FnMut()>>,
+    pick_folder: Option<Box<dyn FnMut()>>,
+    reopen: Option<Reopen>,
     inbox: Inbox,
-    safe_area: Option<Box<dyn Fn() -> [f32; 4]>>,
+    safe_area: Option<SafeArea>,
     touch: bool,
     player: Player,
     /// The side panel of a wide window, which the user may hide.
@@ -110,6 +125,18 @@ pub struct MolvizApp {
     atom_types: bool,
     /// Which of the logged quantities the plot shows.
     series_choice: usize,
+    panel_tab: PanelTab,
+    /// The name typed for a new preset of atom types.
+    preset_name: String,
+}
+
+/// What the side panel or the drawer shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelTab {
+    /// The data sets of the project.
+    Files,
+    /// The optimizations, sets of modes and so on of the file open.
+    Sections,
 }
 
 impl MolvizApp {
@@ -119,8 +146,11 @@ impl MolvizApp {
             .as_ref()
             .ok_or("the app needs the wgpu renderer")?;
         let mut viewer = Viewer::new();
+        if let Some(dir) = &startup.data_dir {
+            viewer.use_storage(dir);
+        }
         match &startup.path {
-            Some(path) => viewer.open_path(path),
+            Some(path) => viewer.open_local(path),
             None => viewer.open_demo(),
         }
         startup.inbox.attach(&context.egui_ctx);
@@ -135,11 +165,13 @@ impl MolvizApp {
                 spacing.icon_width_inner = 14.0;
             });
         }
-        Ok(Self {
+        let mut app = Self {
             viewer,
             renderer: SceneRenderer::new(&render_state.adapter, &render_state.device),
             texture: None,
             pick_file: startup.pick_file,
+            pick_folder: startup.pick_folder,
+            reopen: startup.reopen,
             inbox: startup.inbox,
             safe_area: startup.safe_area,
             touch: startup.touch,
@@ -153,17 +185,108 @@ impl MolvizApp {
             spectrum: false,
             atom_types: false,
             series_choice: 0,
-        })
+            panel_tab: PanelTab::Sections,
+            preset_name: String::new(),
+        };
+        app.after_open();
+        Ok(app)
     }
 
     fn open_incoming(&mut self) {
         for item in self.inbox.take() {
             match item {
                 Incoming::Open(path) => {
-                    self.viewer.open_path(&path);
-                    self.player.playing = false;
+                    self.viewer.open_local(&path);
+                    self.after_open();
+                }
+                Incoming::Project { name, key, vfs } => {
+                    self.viewer.open_project(&name, &key, vfs, None);
+                    self.after_open();
                 }
                 Incoming::Failed(message) => self.viewer.error = Some(message),
+            }
+        }
+    }
+
+    /// A file or project was opened: show its sections, or its files if no file is open.
+    fn after_open(&mut self) {
+        self.player.playing = false;
+        self.series_choice = 0;
+        self.panel_tab = if self.viewer.project().is_some() && self.viewer.name().is_none() {
+            PanelTab::Files
+        } else {
+            PanelTab::Sections
+        };
+        if self.viewer.project().is_some() {
+            self.side_panel = true;
+            // Nothing to look at yet: the files to choose from.
+            self.drawer = self.viewer.name().is_none();
+        }
+    }
+
+    /// Pickers for a file or a folder, then what was opened recently.
+    fn open_menu(&mut self, ui: &mut egui::Ui) {
+        if let Some(pick) = self.pick_file.as_mut()
+            && ui
+                .button("File…")
+                .on_hover_text("A file, or a zip or tar archive as a project")
+                .clicked()
+        {
+            ui.close();
+            pick();
+        }
+        if let Some(pick) = self.pick_folder.as_mut()
+            && ui
+                .button("Folder…")
+                .on_hover_text("A folder as a project")
+                .clicked()
+        {
+            ui.close();
+            pick();
+        }
+        ui.separator();
+        self.recent_menu(ui);
+    }
+
+    /// Recent projects first, then files. A path opens directly; a URI needs the platform.
+    fn recent_menu(&mut self, ui: &mut egui::Ui) {
+        let entries: Vec<(bool, String)> = (self
+            .viewer
+            .recent_projects()
+            .iter()
+            .map(|p| (true, p.clone())))
+        .chain(
+            self.viewer
+                .recent_files()
+                .iter()
+                .map(|f| (false, f.clone())),
+        )
+        .collect();
+        if entries.is_empty() {
+            ui.label("Nothing opened yet");
+            return;
+        }
+        let mut chosen = None;
+        let mut last_kind = None;
+        for (project, entry) in &entries {
+            if last_kind.is_some_and(|k| k != *project) {
+                ui.separator();
+            }
+            last_kind = Some(*project);
+            let name = display_name(entry);
+            let label = if *project { format!("{name}/") } else { name };
+            if ui.button(label).on_hover_text(entry.as_str()).clicked() {
+                chosen = Some(entry.clone());
+                ui.close();
+            }
+        }
+        if let Some(entry) = chosen {
+            if entry.contains("://") {
+                if let Some(reopen) = self.reopen.as_mut() {
+                    reopen(&entry);
+                }
+            } else {
+                self.inbox.push(Incoming::Open(entry.into()));
             }
         }
     }
@@ -207,17 +330,18 @@ impl MolvizApp {
                     .on_hover_text("Sections and modes at the side");
             }
             SectionsAccess::Drawer => {
-                if ui.button("Sections").clicked() {
+                let label = if self.viewer.project().is_some() {
+                    "Files"
+                } else {
+                    "Sections"
+                };
+                if ui.button(label).clicked() {
                     self.drawer = true;
                 }
             }
             SectionsAccess::None => {}
         }
-        if let Some(pick) = self.pick_file.as_mut()
-            && ui.button("Open…").clicked()
-        {
-            pick();
-        }
+        ui.menu_button("Open", |ui| self.open_menu(ui));
         let mut style = self.viewer.style();
         egui::ComboBox::from_id_salt("style")
             .selected_text(style.label())
@@ -321,19 +445,123 @@ impl MolvizApp {
     /// The side panel of a wide window, with a button to hide it.
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
+        if self.panel_tabs(ui, "«", "Hide the panel") {
+            self.side_panel = false;
+        }
+        self.panel_body(ui);
+    }
+
+    /// The tabs there are, and a button to close; returns whether it was clicked.
+    fn panel_tabs(&mut self, ui: &mut egui::Ui, close: &str, hint: &str) -> bool {
+        let has_files = self.viewer.project().is_some();
+        let has_sections = !self.viewer.sections().is_empty();
+        if !has_files {
+            self.panel_tab = PanelTab::Sections;
+        } else if !has_sections {
+            self.panel_tab = PanelTab::Files;
+        }
+        let mut closed = false;
         ui.horizontal(|ui| {
-            ui.strong("Sections");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("«")
-                    .on_hover_text("Hide the panel")
-                    .clicked()
-                {
-                    self.side_panel = false;
+            for (tab, label, shown) in [
+                (PanelTab::Files, "Files", has_files),
+                (PanelTab::Sections, "Sections", has_sections),
+            ] {
+                if shown {
+                    ui.selectable_value(&mut self.panel_tab, tab, label);
                 }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                closed = ui.button(close).on_hover_text(hint).clicked();
             });
         });
-        self.section_list(ui);
+        ui.separator();
+        closed
+    }
+
+    fn panel_body(&mut self, ui: &mut egui::Ui) -> Picked {
+        match self.panel_tab {
+            PanelTab::Files => self.file_list(ui),
+            PanelTab::Sections => self.section_list(ui),
+        }
+    }
+
+    /// The data sets of the project, by folder; a click opens one, or one of its files alone.
+    fn file_list(&mut self, ui: &mut egui::Ui) -> Picked {
+        let Some(project) = self.viewer.project() else {
+            return Picked::Nothing;
+        };
+        let name = project.name.clone();
+        let datasets = project.datasets.clone();
+        let can_export = project.can_export();
+        let current = self.viewer.opened_path().map(str::to_owned);
+        let mut chosen = None;
+        let mut close = false;
+        let mut export = false;
+        ui.horizontal(|ui| {
+            ui.strong(&name);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.small_button("Close").clicked();
+            });
+        });
+        if can_export
+            && ui
+                .button("Save settings in the folder")
+                .on_hover_text(".molviz/project.toml, which then comes first")
+                .clicked()
+        {
+            export = true;
+        }
+        if datasets.is_empty() {
+            ui.weak("No files the app can open");
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("files")
+            .show(ui, |ui| {
+                let mut folder: Option<&str> = None;
+                for dataset in &datasets {
+                    if folder != Some(dataset.folder.as_str()) {
+                        folder = Some(dataset.folder.as_str());
+                        if !dataset.folder.is_empty() {
+                            ui.add_space(4.0);
+                            ui.weak(format!("{}/", dataset.folder));
+                        }
+                    }
+                    let open = current.as_deref() == Some(dataset.main.as_str());
+                    if ui.selectable_label(open, &dataset.name).clicked() {
+                        chosen = Some(dataset.main.clone());
+                    }
+                    if !dataset.members.is_empty() {
+                        ui.indent(&dataset.main, |ui| {
+                            for member in &dataset.members {
+                                let short = member.rsplit('/').next().unwrap_or(member);
+                                let open = current.as_deref() == Some(member.as_str());
+                                let text = egui::RichText::new(short).small();
+                                if ui.selectable_label(open, text).clicked() {
+                                    chosen = Some(member.clone());
+                                }
+                            }
+                        });
+                    }
+                }
+            });
+        if export {
+            self.viewer.error = match self.viewer.export_project_settings() {
+                Ok(_) => None,
+                Err(error) => Some(format!("could not save the settings: {error}")),
+            };
+        }
+        if close {
+            self.viewer.close_project();
+            return Picked::Nothing;
+        }
+        match chosen {
+            Some(path) => {
+                self.viewer.open_project_file(&path);
+                self.after_open();
+                Picked::Frames
+            }
+            None => Picked::Nothing,
+        }
     }
 
     /// The side panel as a drawer over the scene, for phones and narrow windows. A tap beside it,
@@ -372,15 +600,10 @@ impl MolvizApp {
                 egui::Frame::side_top_panel(ui.style()).show(ui, |ui| {
                     ui.set_min_size(vec2(width, content.height()));
                     ui.set_max_size(vec2(width, content.height()));
-                    ui.horizontal(|ui| {
-                        ui.strong("Sections");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("×").clicked() {
-                                self.drawer = false;
-                            }
-                        });
-                    });
-                    match self.section_list(ui) {
+                    if self.panel_tabs(ui, "×", "Close") {
+                        self.drawer = false;
+                    }
+                    match self.panel_body(ui) {
                         Picked::Mode | Picked::Frames => self.drawer = false,
                         Picked::Nothing | Picked::Modes => {}
                     }
@@ -670,6 +893,10 @@ impl MolvizApp {
         let mut open = true;
         let mut chosen = None;
         let map = self.viewer.type_map().cloned().unwrap_or_default();
+        let presets = self.viewer.type_presets();
+        let preset_name = &mut self.preset_name;
+        let mut apply = None;
+        let mut save = false;
         egui::Window::new("Atom types")
             .open(&mut open)
             .default_pos(content.left_top() + vec2(12.0, 60.0))
@@ -715,8 +942,38 @@ impl MolvizApp {
                             }
                         });
                     });
+                // Type maps kept by name, for other files of the same force field.
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if !presets.is_empty() {
+                        ui.label("Presets:");
+                    }
+                    for name in &presets {
+                        if ui.button(name).on_hover_text("Apply").clicked() {
+                            apply = Some(name.clone());
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(preset_name)
+                            .hint_text("Name")
+                            .desired_width(140.0),
+                    );
+                    let named = !preset_name.trim().is_empty();
+                    save = ui
+                        .add_enabled(named, egui::Button::new("Save as a preset"))
+                        .clicked();
+                });
             });
         self.atom_types = open;
+        if let Some(name) = apply {
+            self.viewer.apply_type_preset(&name);
+        }
+        if save {
+            self.viewer.save_type_preset(&self.preset_name);
+            self.preset_name.clear();
+        }
         if let Some((atom_type, element)) = chosen {
             self.viewer.set_type_element(atom_type, element);
         }
@@ -823,6 +1080,22 @@ impl MolvizApp {
             ui.ctx().request_repaint();
         }
     }
+}
+
+/// The last part of a path or URI, decoded enough to read.
+fn display_name(entry: &str) -> String {
+    let last = entry
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(entry);
+    // Android tree URIs end in "primary%3ADownload%2Fruns".
+    let decoded = last.replace("%3A", ":").replace("%2F", "/");
+    decoded
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or(&decoded)
+        .to_owned()
 }
 
 /// How far the atom that moves most swings.
@@ -967,7 +1240,9 @@ impl MolvizApp {
     /// Whether there is anything to choose between: several sections, or modes.
     fn has_choices(&self) -> bool {
         let sections = self.viewer.sections();
-        sections.len() > 1 || sections.iter().any(|s| matches!(s, Section::Vibrations(_)))
+        self.viewer.project().is_some()
+            || sections.len() > 1
+            || sections.iter().any(|s| matches!(s, Section::Vibrations(_)))
     }
 
     fn layout(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
@@ -978,9 +1253,6 @@ impl MolvizApp {
             (true, true) if !self.touch => SectionsAccess::PanelToggle,
             (true, _) => SectionsAccess::Drawer,
         };
-        if access != SectionsAccess::Drawer {
-            self.drawer = false;
-        }
         // Panels shown first are nearer the edge of the window.
         if self.touch {
             egui::Panel::bottom("toolbar").show(ui, |ui| self.toolbar(ui, access));

@@ -1,5 +1,9 @@
 //! A common interface to where files live: a local folder now, archives and cloud storage later.
 
+mod archive;
+
+pub use archive::{ArchiveKind, TarSource, ZipSource, open_archive};
+
 use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
@@ -30,6 +34,21 @@ pub trait Vfs: Send + Sync {
             .filter(|entry| parent(&entry.path) == folder)
             .collect())
     }
+}
+
+/// A folder, or an archive by its name, of the local file system as a source.
+pub fn open_local(path: &Path) -> io::Result<Box<dyn Vfs>> {
+    if path.is_dir() {
+        return Ok(Box::new(LocalDir::new(path)));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let kind = ArchiveKind::from_name(&name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name} is neither a folder nor a zip or tar archive"),
+        )
+    })?;
+    open_archive(kind, Box::new(File::open(path)?))
 }
 
 /// The folder of a path within a source, "" at the root.

@@ -1,16 +1,20 @@
 //! Application state. Ties the parsers to the renderer and does not know which UI calls it.
 
+pub mod settings;
+
 use std::collections::BTreeMap;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use glam::Vec3;
 use molviz_core::{
     CalcResult, Cell, Element, FrameClock, FrameSet, FrameSetKind, Section, Series, SeriesAxis,
     Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, detect_bonds,
 };
+use molviz_io::project::{self, Dataset};
 use molviz_render::{OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData};
-use molviz_vfs::{LocalDir, ReadSeek};
+use molviz_vfs::{ArchiveKind, LocalDir, ReadSeek, Vfs};
+use settings::{ProjectSettings, Settings, Storage, remember, type_map_table};
 
 const DEMO: &str = include_str!("../assets/benzene.xyz");
 const BOND_RADIUS: f32 = 0.12;
@@ -62,6 +66,10 @@ impl AtomStyle {
             Self::Sticks => "Sticks",
             Self::GaussView => "GaussView",
         }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.label() == label)
     }
 
     /// The background the style wants, sRGB; `None` leaves it to the UI.
@@ -133,6 +141,25 @@ struct Molecule {
     bonds_from_file: bool,
 }
 
+/// A folder or an archive of data sets, with settings of its own.
+pub struct Project {
+    pub name: String,
+    /// The path or URI the project was opened from, which its settings are kept under.
+    pub key: String,
+    pub datasets: Vec<Dataset>,
+    vfs: Box<dyn Vfs>,
+    settings: ProjectSettings,
+    /// The folder on the local file system, into which settings can be saved.
+    folder: Option<PathBuf>,
+}
+
+impl Project {
+    /// Whether the settings can go into the project's folder.
+    pub fn can_export(&self) -> bool {
+        self.folder.is_some()
+    }
+}
+
 /// The view as `fit` left it, to fit again when the viewport changes shape before the user has
 /// moved the camera.
 struct Fitted {
@@ -164,6 +191,9 @@ pub struct Viewer {
     auto_rebond: bool,
     style: AtomStyle,
     molecule: Option<Molecule>,
+    project: Option<Project>,
+    storage: Option<Storage>,
+    settings: Settings,
     stale: Stale,
     vibration_stale: bool,
     fit_pending: bool,
@@ -189,6 +219,9 @@ impl Viewer {
             auto_rebond: false,
             style: AtomStyle::default(),
             molecule: None,
+            project: None,
+            storage: None,
+            settings: Settings::default(),
             stale: Stale::Nothing,
             vibration_stale: false,
             fit_pending: false,
@@ -198,6 +231,197 @@ impl Viewer {
 
     pub fn open_demo(&mut self) {
         self.open("benzene", Box::new(Cursor::new(DEMO.as_bytes())));
+    }
+
+    /// Keeps settings, recent files and project indexes in `dir` from now on.
+    pub fn use_storage(&mut self, dir: impl Into<PathBuf>) {
+        let storage = Storage::new(dir);
+        self.settings = storage.settings();
+        self.storage = Some(storage);
+    }
+
+    fn save_settings(&mut self) {
+        if let Some(storage) = &self.storage
+            && let Err(error) = storage.save_settings(&self.settings)
+        {
+            self.error = Some(format!("could not save the settings: {error}"));
+        }
+    }
+
+    fn save_project_settings(&mut self) {
+        if let (Some(storage), Some(project)) = (&self.storage, &self.project)
+            && let Err(error) =
+                storage.save_project(&project.key, project.folder.as_deref(), &project.settings)
+        {
+            self.error = Some(format!("could not save the project settings: {error}"));
+        }
+    }
+
+    /// Most recent first, as paths or URIs.
+    pub fn recent_files(&self) -> &[String] {
+        &self.settings.recent_files
+    }
+
+    pub fn recent_projects(&self) -> &[String] {
+        &self.settings.recent_projects
+    }
+
+    /// A file, or a folder or an archive as a project, of the local file system.
+    pub fn open_local(&mut self, path: &Path) {
+        let archive = ArchiveKind::from_name(&path.to_string_lossy()).is_some();
+        if path.is_dir() || archive {
+            match molviz_vfs::open_local(path) {
+                Ok(vfs) => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    let folder = path.is_dir().then(|| path.to_owned());
+                    self.open_project(&name, &path.to_string_lossy(), vfs, folder);
+                }
+                Err(error) => self.error = Some(format!("{}: {error}", path.display())),
+            }
+            return;
+        }
+        self.open_path(path);
+        if self.error.is_none() {
+            remember(&mut self.settings.recent_files, &path.to_string_lossy());
+            self.save_settings();
+        }
+    }
+
+    /// Indexes a project and opens the data set looked at last, or the only one.
+    pub fn open_project(
+        &mut self,
+        name: &str,
+        key: &str,
+        vfs: Box<dyn Vfs>,
+        folder: Option<PathBuf>,
+    ) {
+        let mut cache = self
+            .storage
+            .as_ref()
+            .map(|s| s.index(key))
+            .unwrap_or_default();
+        let files = match project::scan(vfs.as_ref(), &mut cache) {
+            Ok(files) => files,
+            Err(error) => {
+                self.error = Some(format!("{name}: {error}"));
+                return;
+            }
+        };
+        if let Some(storage) = &self.storage {
+            // The index is a cache: not saving it costs time, nothing else.
+            let _ = storage.save_index(key, &cache);
+        }
+        let settings = self
+            .storage
+            .as_ref()
+            .map(|s| s.project(key, folder.as_deref()))
+            .unwrap_or_default();
+        if let Some(style) = settings.style.as_deref().and_then(AtomStyle::from_label) {
+            self.set_style(style);
+        }
+        let datasets = project::group(&files);
+        let open = settings
+            .last_dataset
+            .clone()
+            .filter(|last| files.iter().any(|(entry, _)| &entry.path == last))
+            .or_else(|| (datasets.len() == 1).then(|| datasets[0].main.clone()));
+        self.project = Some(Project {
+            name: name.to_owned(),
+            key: key.to_owned(),
+            datasets,
+            vfs,
+            settings,
+            folder,
+        });
+        self.error = None;
+        remember(&mut self.settings.recent_projects, key);
+        self.save_settings();
+        if let Some(path) = open {
+            self.open_project_file(&path);
+        }
+    }
+
+    pub fn project(&self) -> Option<&Project> {
+        self.project.as_ref()
+    }
+
+    /// The file of the project that is open, by its path in the project.
+    pub fn opened_path(&self) -> Option<&str> {
+        self.project.as_ref()?.settings.last_dataset.as_deref()
+    }
+
+    pub fn close_project(&mut self) {
+        self.project = None;
+    }
+
+    /// Opens a file of the project with the files next to it, as a data set.
+    pub fn open_project_file(&mut self, path: &str) {
+        let Some(project) = &self.project else {
+            return;
+        };
+        let result = molviz_io::open_with_neighbors(project.vfs.as_ref(), path);
+        let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let overrides = project.settings.type_map();
+        self.show(&name, result);
+        if self.error.is_some() {
+            return;
+        }
+        // Elements the user chose for types in this project win over the guess.
+        if let Some(molecule) = &mut self.molecule
+            && !molecule.topology.types.is_empty()
+            && !overrides.0.is_empty()
+        {
+            molecule.type_map.0.extend(overrides.0);
+            molecule.type_map.apply(&mut molecule.topology);
+            if !molecule.bonds_from_file {
+                self.rebond();
+            }
+        }
+        if let Some(project) = &mut self.project {
+            project.settings.last_dataset = Some(path.to_owned());
+        }
+        self.save_project_settings();
+    }
+
+    /// Saves the project's settings into its folder, where they then take precedence.
+    pub fn export_project_settings(&mut self) -> Result<PathBuf, String> {
+        let project = self.project.as_ref().ok_or("no project is open")?;
+        let folder = project
+            .folder
+            .as_deref()
+            .ok_or("this project is not a folder of the file system")?;
+        Storage::export_project(folder, &project.settings).map_err(|e| e.to_string())
+    }
+
+    /// The names of the saved type maps.
+    pub fn type_presets(&self) -> Vec<String> {
+        self.settings.type_presets.keys().cloned().collect()
+    }
+
+    /// Keeps the elements of the types under a name, for other files.
+    pub fn save_type_preset(&mut self, name: &str) {
+        let Some(map) = self.type_map() else {
+            return;
+        };
+        let table = type_map_table(map);
+        self.settings
+            .type_presets
+            .insert(name.trim().to_owned(), table);
+        self.save_settings();
+    }
+
+    pub fn apply_type_preset(&mut self, name: &str) {
+        let Some(table) = self.settings.type_presets.get(name).cloned() else {
+            return;
+        };
+        let preset = ProjectSettings {
+            type_map: table,
+            ..Default::default()
+        }
+        .type_map();
+        for (atom_type, element) in preset.0 {
+            self.set_type_element(atom_type, element);
+        }
     }
 
     /// Opens a file of the local file system, with what lies next to it that belongs to it.
@@ -516,10 +740,16 @@ impl Viewer {
         self.style
     }
 
+    /// Draws with a style, which a project remembers.
     pub fn set_style(&mut self, style: AtomStyle) {
-        if style != self.style {
-            self.style = style;
-            self.stale = Stale::Scene;
+        if style == self.style {
+            return;
+        }
+        self.style = style;
+        self.stale = Stale::Scene;
+        if let Some(project) = &mut self.project {
+            project.settings.style = Some(style.label().to_owned());
+            self.save_project_settings();
         }
     }
 
@@ -585,6 +815,13 @@ impl Viewer {
         self.stale = Stale::Scene;
         if !molecule.bonds_from_file {
             self.rebond();
+        }
+        if let Some(project) = &mut self.project {
+            project
+                .settings
+                .type_map
+                .insert(atom_type.to_string(), element.symbol().to_owned());
+            self.save_project_settings();
         }
     }
 
@@ -990,6 +1227,70 @@ mod tests {
         assert_eq!(viewer.frame_at(SeriesAxis::Step), Some(0.0));
         assert_eq!(viewer.frame_near(SeriesAxis::Step, 80.0, &[0, 1]), Some(1));
         assert_eq!(viewer.frame_at(SeriesAxis::Time), None);
+    }
+
+    #[test]
+    fn a_project_remembers_its_data_set_and_types() {
+        let root = std::env::temp_dir().join(format!("molviz-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("run");
+        std::fs::create_dir_all(folder.join("md")).unwrap();
+        std::fs::write(
+            folder.join("water.xyz"),
+            "3\n\nO 0 0 0\nH 0.76 0 0.6\nH -0.76 0 0.6\n",
+        )
+        .unwrap();
+        std::fs::write(
+            folder.join("md/run.lammpstrj"),
+            "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\nITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\n\
+             ITEM: ATOMS id type x y z\n1 1 0 0 0\n2 2 1.1 0 0\n",
+        )
+        .unwrap();
+        let open = || {
+            let mut viewer = Viewer::new();
+            viewer.use_storage(root.join("app"));
+            viewer.open_local(&folder);
+            viewer
+        };
+
+        let mut viewer = open();
+        assert_eq!(viewer.error, None);
+        let project = viewer.project().unwrap();
+        assert_eq!(project.datasets.len(), 2);
+        assert!(
+            viewer.name().is_none(),
+            "two data sets: none is opened by itself"
+        );
+        viewer.open_project_file("md/run.lammpstrj");
+        viewer.set_type_element(1, Element(6));
+        viewer.set_type_element(2, Element(8));
+        viewer.set_style(AtomStyle::Sticks);
+        assert_eq!(viewer.recent_projects().len(), 1);
+
+        // A new run: the same data set, elements and style.
+        let viewer = open();
+        assert_eq!(viewer.name(), Some("run.lammpstrj"));
+        assert_eq!(viewer.elements(), [Element(6), Element(8)]);
+        assert_eq!(viewer.num_bonds(), 1);
+        assert_eq!(viewer.style(), AtomStyle::Sticks);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn type_presets() {
+        let root = std::env::temp_dir().join(format!("molviz-presets-{}", std::process::id()));
+        let dump = "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\nITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\n\
+                    ITEM: ATOMS id type x y z\n1 1 0 0 0\n2 2 1.1 0 0\n";
+        let mut viewer = viewer(Box::leak(dump.to_owned().into_boxed_str()));
+        viewer.use_storage(&root);
+        viewer.set_type_element(1, Element(1));
+        viewer.set_type_element(2, Element(8));
+        viewer.save_type_preset("water ");
+        assert_eq!(viewer.type_presets(), ["water"]);
+        viewer.set_type_element(1, Element(6));
+        viewer.apply_type_preset("water");
+        assert_eq!(viewer.elements(), [Element(1), Element(8)]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

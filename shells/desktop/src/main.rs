@@ -4,15 +4,21 @@ use molviz_ui::{Inbox, Incoming, MolvizApp, Startup};
 
 fn main() -> eframe::Result {
     let inbox = Inbox::default();
-    let picked = inbox.clone();
+    let (file, folder) = (inbox.clone(), inbox.clone());
     let mut startup = Startup {
         path: std::env::args_os().nth(1).map(Into::into),
         pick_file: Some(Box::new(move || {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
-                picked.push(Incoming::Open(path));
+                file.push(Incoming::Open(path));
+            }
+        })),
+        pick_folder: Some(Box::new(move || {
+            if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                folder.push(Incoming::Open(path));
             }
         })),
         inbox,
+        data_dir: dirs::data_dir().map(|dir| dir.join("molviz")),
         ..Default::default()
     };
     // MOLVIZ_PHONE=left,top,right,bottom shows the phone layout with system bars of those sizes

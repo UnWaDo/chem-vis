@@ -11,3 +11,4 @@ log.workspace = true
 molviz-app.workspace = true
 molviz-core.workspace = true
 molviz-render.workspace = true
+molviz-vfs.workspace = true
