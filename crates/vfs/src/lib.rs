@@ -1,0 +1,118 @@
+//! A common interface to where files live: a local folder now, archives and cloud storage later.
+
+use std::fs::File;
+use std::io::{self, Read, Seek};
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// A file in a source. The path is relative to the source root, with `/` separators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub path: String,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+pub trait Vfs: Send + Sync {
+    fn list(&self) -> io::Result<Vec<Entry>>;
+    fn open(&self, path: &str) -> io::Result<Box<dyn ReadSeek>>;
+}
+
+/// A folder on the local file system.
+pub struct LocalDir {
+    root: PathBuf,
+}
+
+impl LocalDir {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn walk(&self, dir: &Path, prefix: &str, entries: &mut Vec<Entry>) -> io::Result<()> {
+        for item in std::fs::read_dir(dir)? {
+            let item = item?;
+            let metadata = item.metadata()?;
+            let path = format!("{prefix}{}", item.file_name().to_string_lossy());
+            if metadata.is_dir() {
+                self.walk(&item.path(), &format!("{path}/"), entries)?;
+            } else {
+                entries.push(Entry {
+                    path,
+                    size: metadata.len(),
+                    modified: metadata.modified().ok(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Vfs for LocalDir {
+    fn list(&self) -> io::Result<Vec<Entry>> {
+        let mut entries = Vec::new();
+        self.walk(&self.root, "", &mut entries)?;
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
+    }
+
+    fn open(&self, path: &str) -> io::Result<Box<dyn ReadSeek>> {
+        let relative = Path::new(path);
+        if !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("path escapes the source root: {path}"),
+            ));
+        }
+        Ok(Box::new(File::open(self.root.join(relative))?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("molviz-vfs-{name}-{}", std::process::id()));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.xyz"), "abc").unwrap();
+        fs::write(dir.join("sub").join("b.out"), "hello").unwrap();
+        dir
+    }
+
+    #[test]
+    fn lists_files_recursively() {
+        let dir = temp_dir("list");
+        let entries = LocalDir::new(&dir).list().unwrap();
+        let paths: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["a.xyz", "sub/b.out"]);
+        assert_eq!(entries[1].size, 5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opens_with_random_access() {
+        let dir = temp_dir("open");
+        let mut file = LocalDir::new(&dir).open("sub/b.out").unwrap();
+        file.seek(io::SeekFrom::Start(2)).unwrap();
+        let mut rest = String::new();
+        file.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "llo");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_leave_the_root() {
+        let dir = temp_dir("escape");
+        let source = LocalDir::new(&dir);
+        assert!(source.open("../a.xyz").is_err());
+        assert!(source.open("sub/../../a.xyz").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

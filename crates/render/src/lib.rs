@@ -1,0 +1,18 @@
+//! GPU rendering of molecules. Knows nothing about the UI: it draws into its own texture, which the
+//! caller shows however it likes.
+
+mod camera;
+mod scene;
+
+pub use camera::OrbitCamera;
+pub use scene::{MAX_SAMPLE_COUNT, SceneData, SceneRenderer, TARGET_FORMAT};
+
+/// Which graphics APIs to use on this platform. GL is the fallback for weak Android drivers.
+pub fn preferred_backends() -> wgpu::Backends {
+    if cfg!(windows) {
+        // Vulkan drivers for Intel integrated GPUs have crashed here at device creation.
+        wgpu::Backends::DX12
+    } else {
+        wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::GL
+    }
+}

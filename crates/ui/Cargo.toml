@@ -1,0 +1,11 @@
+[package]
+name = "molviz-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe.workspace = true
+log.workspace = true
+molviz-app.workspace = true
+molviz-render.workspace = true

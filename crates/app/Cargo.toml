@@ -1,0 +1,16 @@
+[package]
+name = "molviz-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+molviz-core.workspace = true
+molviz-io.workspace = true
+molviz-render.workspace = true
+molviz-vfs.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true

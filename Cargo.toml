@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/vfs",
+    "crates/io",
+    "crates/render",
+    "crates/app",
+    "crates/ui",
+    "shells/desktop",
+    "shells/android",
+]
+# The Android shell is built with cargo-ndk, see scripts/build-apk.ps1.
+default-members = [
+    "crates/core",
+    "crates/vfs",
+    "crates/io",
+    "crates/render",
+    "crates/app",
+    "crates/ui",
+    "shells/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+molviz-core = { path = "crates/core" }
+molviz-vfs = { path = "crates/vfs" }
+molviz-io = { path = "crates/io" }
+molviz-render = { path = "crates/render" }
+molviz-app = { path = "crates/app" }
+molviz-ui = { path = "crates/ui" }
+
+bytemuck = { version = "1", features = ["derive"] }
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts"] }
+glam = { version = "0.34", features = ["bytemuck"] }
+log = "0.4"
+pollster = "0.4"
+thiserror = "2"
+wgpu = "30"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
