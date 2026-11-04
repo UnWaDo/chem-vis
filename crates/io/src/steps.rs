@@ -2,8 +2,8 @@
 //! sets of normal modes.
 
 use molviz_core::{
-    CalcResult, Element, Frame, FrameSet, FrameSetKind, InMemoryTrajectory, Mode, Section,
-    Topology, Vibrations, detect_bonds,
+    CalcResult, ChargeSet, Element, Excitation, Excitations, Frame, FrameSet, FrameSetKind,
+    InMemoryTrajectory, Mode, Section, Topology, Vibrations, detect_bonds,
 };
 
 use crate::ParseError;
@@ -20,6 +20,8 @@ pub(crate) struct Steps {
     /// The frame section geometries go to; a new one is opened when there is none.
     open: Option<usize>,
     scan: bool,
+    charges: Vec<ChargeSet>,
+    excitations: Option<Excitations>,
 }
 
 impl Steps {
@@ -69,6 +71,33 @@ impl Steps {
     /// The geometries that follow start a new section, of a kind not known yet.
     pub(crate) fn end_section(&mut self) {
         self.open = None;
+    }
+
+    /// Partial charges of the last geometry; a later set of the same scheme replaces it. A set of
+    /// another size, as of a fragment, is dropped.
+    pub(crate) fn set_charges(&mut self, scheme: &str, charges: Vec<f32>) {
+        if charges.len() != self.elements.len() || charges.is_empty() {
+            return;
+        }
+        let set = ChargeSet {
+            scheme: scheme.to_owned(),
+            frame: self.last_frame(),
+            charges,
+        };
+        match self.charges.iter_mut().find(|c| c.scheme == scheme) {
+            Some(old) => *old = set,
+            None => self.charges.push(set),
+        }
+    }
+
+    /// Excited states of the last geometry, replacing any before.
+    pub(crate) fn set_excitations(&mut self, states: Vec<Excitation>) {
+        if !states.is_empty() {
+            self.excitations = Some(Excitations {
+                frame: self.last_frame(),
+                states,
+            });
+        }
     }
 
     /// The optimizations are the steps of a relaxed scan.
@@ -183,6 +212,8 @@ impl Steps {
         )
         .with_energies(self.energies);
         result.sections = self.sections;
+        result.charges = self.charges;
+        result.excitations = self.excitations;
         Ok(result)
     }
 }

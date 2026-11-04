@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader};
 
-use molviz_core::{CalcResult, Element, Vibrations};
+use molviz_core::{CalcResult, Element, Excitation, Vibrations};
 use molviz_vfs::ReadSeek;
 
 use crate::ParseError;
@@ -25,6 +25,8 @@ enum Section {
     Frequencies,
     NormalModes,
     IrSpectrum,
+    Charges(&'static str),
+    Absorption,
 }
 
 fn section(line: &str) -> Option<Section> {
@@ -34,6 +36,16 @@ fn section(line: &str) -> Option<Section> {
         "VIBRATIONAL FREQUENCIES" => return Some(Section::Frequencies),
         "NORMAL MODES" => return Some(Section::NormalModes),
         "IR SPECTRUM" => return Some(Section::IrSpectrum),
+        "MULLIKEN ATOMIC CHARGES" | "MULLIKEN ATOMIC CHARGES AND SPIN POPULATIONS" => {
+            return Some(Section::Charges("Mulliken"));
+        }
+        "LOEWDIN ATOMIC CHARGES" | "LOEWDIN ATOMIC CHARGES AND SPIN POPULATIONS" => {
+            return Some(Section::Charges("Loewdin"));
+        }
+        "CHELPG Charges" => return Some(Section::Charges("CHELPG")),
+        "ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS" => {
+            return Some(Section::Absorption);
+        }
         _ => {}
     }
     if let Some(rest) = line.strip_prefix("FINAL SINGLE POINT ENERGY") {
@@ -124,6 +136,14 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
                 if let Some(pending) = &mut pending {
                     pending.intensities = read_ir_spectrum(&mut lines)?;
                 }
+            }
+            Some(Section::Charges(scheme)) => {
+                let charges = read_charges(&mut lines)?;
+                steps.set_charges(scheme, charges);
+            }
+            Some(Section::Absorption) => {
+                let states = read_absorption(&mut lines)?;
+                steps.set_excitations(states);
             }
         }
     }
@@ -240,6 +260,66 @@ fn read_normal_modes(
         }
     }
     Ok(columns)
+}
+
+/// Lines like `   0 C :    0.184923` (with a spin population after it in open shells), or
+/// `  0   O   :      -0.712` for CHELPG.
+fn read_charges(lines: &mut Lines<impl BufRead>) -> Result<Vec<f32>, ParseError> {
+    let mut charges = Vec::new();
+    let mut skipped = 0;
+    while let Some(line) = lines.next_line()? {
+        let value = line.split_once(':').and_then(|(atom, rest)| {
+            atom.split_whitespace().next()?.parse::<usize>().ok()?;
+            rest.split_whitespace().next()?.parse::<f32>().ok()
+        });
+        match value {
+            Some(value) => charges.push(value),
+            None if !charges.is_empty() => break,
+            None if skipped < MAX_PREAMBLE => skipped += 1,
+            None => break,
+        }
+    }
+    Ok(charges)
+}
+
+/// Electron volts in a wavenumber.
+const EV_PER_CM: f64 = 1.0 / 8065.544;
+
+/// The table of transitions: ORCA 5 gives state, energy in cm-1, wavelength in nm and oscillator
+/// strength; ORCA 6 names the transition, as `0-1A  ->  1-1A`, and gives the energy in eV first.
+fn read_absorption(lines: &mut Lines<impl BufRead>) -> Result<Vec<Excitation>, ParseError> {
+    let mut states = Vec::new();
+    let mut skipped = 0;
+    while let Some(line) = lines.next_line()? {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let number = |i: usize| fields.get(i).and_then(|f| f.parse::<f64>().ok());
+        let state = if fields.get(1) == Some(&"->") {
+            (|| {
+                Some(Excitation {
+                    energy_ev: number(3)?,
+                    wavelength_nm: number(5)?,
+                    oscillator_strength: number(6)?,
+                })
+            })()
+        } else if fields.first().is_some_and(|f| f.parse::<u32>().is_ok()) {
+            (|| {
+                Some(Excitation {
+                    energy_ev: number(1)? * EV_PER_CM,
+                    wavelength_nm: number(2)?,
+                    oscillator_strength: number(3)?,
+                })
+            })()
+        } else {
+            None
+        };
+        match state {
+            Some(state) => states.push(state),
+            None if !states.is_empty() => break,
+            None if skipped < MAX_PREAMBLE => skipped += 1,
+            None => break,
+        }
+    }
+    Ok(states)
 }
 
 /// `   6:   1638.48   0.012345   62.39  0.003829  ( ... )`: intensities in km/mol by mode number.
@@ -385,6 +465,70 @@ mod tests {
             sections(&result),
             ["Scan [1, 3]", "Optimization [0, 1]", "Optimization [2, 3]"]
         );
+    }
+
+    /// The fixture with `block` after the energy of the final geometry.
+    fn with_block(block: &str) -> String {
+        let at = WATER_OPT_FREQ
+            .find("-----------------------\nVIBRATIONAL")
+            .unwrap();
+        format!(
+            "{}{block}\n{}",
+            &WATER_OPT_FREQ[..at],
+            &WATER_OPT_FREQ[at..]
+        )
+    }
+
+    #[test]
+    fn charges_of_several_schemes() {
+        let text = with_block(
+            "-----------------------\nMULLIKEN ATOMIC CHARGES\n-----------------------\n\
+             \x20  0 O :   -0.345678\n   1 H :    0.172839\n   2 H :    0.172839\n\
+             Sum of atomic charges:   -0.0000000\n\n\
+             ----------------------\nLOEWDIN ATOMIC CHARGES\n----------------------\n\
+             \x20  0 O :   -0.2\n   1 H :    0.1\n   2 H :    0.1\n\n\
+             CHELPG Charges\n--------------------------------\n  0   O   :      -0.712\n\
+             \x20 1   H   :       0.356\n  2   H   :       0.356\n--------------------------------\n",
+        );
+        let result = parse(&text).unwrap();
+        let schemes: Vec<&str> = result.charges.iter().map(|c| c.scheme.as_str()).collect();
+        assert_eq!(schemes, ["Mulliken", "Loewdin", "CHELPG"]);
+        assert_eq!(result.charges[0].charges, [-0.345678, 0.172839, 0.172839]);
+        assert_eq!(result.charges[2].charges[0], -0.712);
+        assert_eq!(result.charges[0].frame, Some(2));
+    }
+
+    #[test]
+    fn absorption_of_orca_5_and_6() {
+        let orca5 = with_block(
+            "         ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS\n\
+             -----------------------------------------------------------------------------\n\
+             State   Energy    Wavelength  fosc         T2        TX        TY        TZ\n\
+             \x20       (cm-1)      (nm)                 (au**2)    (au)      (au)      (au)\n\
+             -----------------------------------------------------------------------------\n\
+             \x20  1   24641.3    405.8   0.000791966   0.01058   0.05392  -0.07987   0.03597\n\
+             \x20  2   28521.5    350.6   0.010391551   0.11995  -0.23939  -0.21754  -0.12374\n\n",
+        );
+        let states = parse(&orca5).unwrap().excitations.unwrap().states;
+        assert_eq!(states.len(), 2);
+        assert!((states[0].energy_ev - 3.0551).abs() < 1e-3);
+        assert_eq!(
+            (states[1].wavelength_nm, states[1].oscillator_strength),
+            (350.6, 0.010391551)
+        );
+
+        let orca6 = with_block(
+            "                     ABSORPTION SPECTRUM VIA TRANSITION ELECTRIC DIPOLE MOMENTS\n\
+             ---------------------------------------------------------------------------\n\
+             \x20    Transition      Energy     Energy  Wavelength fosc(D2)      D2\n\
+             \x20                     (eV)      (cm-1)    (nm)                 (au**2)\n\
+             ---------------------------------------------------------------------------\n\
+             \x20 0-1A  ->  1-1A    2.114642   17055.7   586.3   2.193328265  42.33590\n\n",
+        );
+        let states = parse(&orca6).unwrap().excitations.unwrap().states;
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].energy_ev, 2.114642);
+        assert_eq!(states[0].wavelength_nm, 586.3);
     }
 
     #[test]

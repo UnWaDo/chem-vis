@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 use glam::Vec3;
 use molviz_core::{
-    CalcResult, Cell, Element, FrameClock, FrameSet, FrameSetKind, Section, Series, SeriesAxis,
-    Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, detect_bonds,
+    CalcResult, Cell, ChargeSet, Element, Excitations, FrameClock, FrameSet, FrameSetKind, Section,
+    Series, SeriesAxis, Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, detect_bonds,
 };
 use molviz_io::project::{self, Dataset};
 use molviz_render::{OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData};
@@ -94,10 +94,12 @@ pub enum Labels {
     /// From one, as programs number atoms in their output.
     Numbers,
     Both,
+    /// Of the charges the atoms are coloured by, or else the first set there is.
+    Charges,
 }
 
 impl Labels {
-    pub const CHOICES: [Labels; 3] = [Self::Elements, Self::Numbers, Self::Both];
+    pub const CHOICES: [Labels; 4] = [Self::Elements, Self::Numbers, Self::Both, Self::Charges];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -105,18 +107,29 @@ impl Labels {
             Self::Elements => "Elements",
             Self::Numbers => "Atom numbers",
             Self::Both => "Elements and numbers",
+            Self::Charges => "Charges",
         }
     }
 
     /// The text for atom `index`, or `None` for no label.
-    pub fn text(self, index: usize, element: Element) -> Option<String> {
+    pub fn text(self, index: usize, element: Element, charge: Option<f32>) -> Option<String> {
         match self {
             Self::None => None,
             Self::Elements => Some(element.symbol().to_owned()),
             Self::Numbers => Some((index + 1).to_string()),
             Self::Both => Some(format!("{}{}", element.symbol(), index + 1)),
+            Self::Charges => charge.map(|q| format!("{q:+.2}")),
         }
     }
+}
+
+/// What the colour of an atom says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Coloring {
+    #[default]
+    Element,
+    /// The partial charge of one of the sets, from red for negative to blue for positive.
+    Charge(usize),
 }
 
 struct Molecule {
@@ -137,6 +150,8 @@ struct Molecule {
     series: Vec<Series>,
     type_table: BTreeMap<u32, TypeInfo>,
     type_map: TypeMap,
+    charges: Vec<ChargeSet>,
+    excitations: Option<Excitations>,
     /// Whether the bonds are the file's own, which a change of types leaves alone.
     bonds_from_file: bool,
 }
@@ -187,6 +202,14 @@ pub struct Viewer {
     pub labels: Labels,
     /// The outline of the periodic cell, where there is one.
     pub show_cell: bool,
+    coloring: Coloring,
+    /// How many atoms a measurement takes: 2 for a distance, 3 an angle, 4 a dihedral.
+    measuring: Option<usize>,
+    /// The atoms picked for the measurement being made.
+    picked: Vec<usize>,
+    measurements: Vec<Vec<usize>>,
+    /// Of the atoms as last drawn, for picking.
+    radii: Vec<f32>,
     /// Find bonds again whenever the geometry changes, as for a scan that breaks bonds.
     auto_rebond: bool,
     style: AtomStyle,
@@ -216,6 +239,11 @@ impl Viewer {
             show_arrows: false,
             labels: Labels::None,
             show_cell: true,
+            coloring: Coloring::Element,
+            measuring: None,
+            picked: Vec::new(),
+            measurements: Vec::new(),
+            radii: Vec::new(),
             auto_rebond: false,
             style: AtomStyle::default(),
             molecule: None,
@@ -456,6 +484,7 @@ impl Viewer {
                 .read_frame(frame)
                 .map_err(|e| e.to_string())?;
             let type_map = TypeMap::guess(&result.type_table);
+            let charges = charge_sets(result.charges, &result.topology.charges);
             Ok(Molecule {
                 name: name.to_owned(),
                 bonds_from_file: !result.topology.bonds.is_empty(),
@@ -472,11 +501,17 @@ impl Viewer {
                 clock: result.clock,
                 series: result.series,
                 type_table: result.type_table,
+                charges,
+                excitations: result.excitations,
                 type_map,
             })
         });
         match result {
             Ok(molecule) => {
+                // The sets of charges of another file are others.
+                self.coloring = Coloring::Element;
+                self.measurements.clear();
+                self.picked.clear();
                 self.molecule = Some(molecule);
                 self.error = None;
                 self.stale = Stale::Scene;
@@ -753,6 +788,37 @@ impl Viewer {
         }
     }
 
+    /// Partial charges by scheme, those of a force field last.
+    pub fn charge_sets(&self) -> &[ChargeSet] {
+        self.molecule.as_ref().map_or(&[], |m| m.charges.as_slice())
+    }
+
+    pub fn coloring(&self) -> Coloring {
+        self.coloring
+    }
+
+    pub fn set_coloring(&mut self, coloring: Coloring) {
+        if coloring != self.coloring {
+            self.coloring = coloring;
+            self.stale = Stale::Scene;
+        }
+    }
+
+    /// The charge of an atom in the set the atoms are coloured by, or else in the first set.
+    pub fn charge(&self, atom: usize) -> Option<f32> {
+        let sets = self.charge_sets();
+        let set = match self.coloring {
+            Coloring::Charge(set) => sets.get(set),
+            Coloring::Element => sets.first(),
+        }?;
+        set.charges.get(atom).copied()
+    }
+
+    /// The excited states, as from TD-DFT.
+    pub fn excitations(&self) -> Option<&Excitations> {
+        self.molecule.as_ref()?.excitations.as_ref()
+    }
+
     /// Quantities the simulation logged, as from log.lammps.
     pub fn series(&self) -> &[Series] {
         self.molecule.as_ref().map_or(&[], |m| m.series.as_slice())
@@ -854,6 +920,108 @@ impl Viewer {
         }
     }
 
+    /// The atom a ray hits first, by the spheres as drawn.
+    pub fn pick(&self, origin: Vec3, direction: Vec3) -> Option<usize> {
+        let molecule = self.molecule.as_ref()?;
+        molecule
+            .positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| {
+                // Small atoms get a margin, so that a finger can hit them.
+                let radius = self.radii.get(i).copied().unwrap_or(0.3).max(0.25);
+                let to = Vec3::from(p) - origin;
+                let along = to.dot(direction);
+                let miss2 = to.length_squared() - along * along;
+                (along > 0.0 && miss2 <= radius * radius)
+                    .then(|| (i, along - (radius * radius - miss2).sqrt()))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// Picking atoms makes measurements of `atoms` atoms each; `None` stops it.
+    pub fn set_measuring(&mut self, atoms: Option<usize>) {
+        self.measuring = atoms.filter(|n| (2..=4).contains(n));
+        self.picked.clear();
+    }
+
+    pub fn measuring(&self) -> Option<usize> {
+        self.measuring
+    }
+
+    /// Adds an atom to the measurement being made, which is kept once it has its atoms. Picking
+    /// the last atom again takes it back.
+    pub fn pick_atom(&mut self, atom: usize) {
+        let Some(needed) = self.measuring else {
+            return;
+        };
+        if self.picked.last() == Some(&atom) {
+            self.picked.pop();
+            return;
+        }
+        if self.picked.contains(&atom) {
+            return;
+        }
+        self.picked.push(atom);
+        if self.picked.len() == needed {
+            self.measurements.push(std::mem::take(&mut self.picked));
+        }
+    }
+
+    pub fn picked(&self) -> &[usize] {
+        &self.picked
+    }
+
+    pub fn measurements(&self) -> &[Vec<usize>] {
+        &self.measurements
+    }
+
+    pub fn remove_measurement(&mut self, index: usize) {
+        if index < self.measurements.len() {
+            self.measurements.remove(index);
+        }
+    }
+
+    pub fn clear_measurements(&mut self) {
+        self.measurements.clear();
+        self.picked.clear();
+    }
+
+    /// A distance in angstroms, an angle or a dihedral in degrees, for the geometry shown.
+    pub fn measure(&self, atoms: &[usize]) -> Option<f32> {
+        let molecule = self.molecule.as_ref()?;
+        let at = |i: usize| molecule.positions.get(i).map(|&p| Vec3::from(p));
+        let points: Option<Vec<Vec3>> = atoms.iter().map(|&i| at(i)).collect();
+        measure(&points?)
+    }
+
+    /// The value of a measurement with its unit, as "0.958 Å" or "104.5°".
+    pub fn measurement_value(&self, atoms: &[usize]) -> Option<String> {
+        let value = self.measure(atoms)?;
+        Some(if atoms.len() == 2 {
+            format!("{value:.3} Å")
+        } else {
+            format!("{value:.1}°")
+        })
+    }
+
+    /// The text of a measurement, as "O1–H2 0.958 Å".
+    pub fn measurement_label(&self, atoms: &[usize]) -> Option<String> {
+        let value = self.measure(atoms)?;
+        let elements = self.elements();
+        let names: Vec<String> = atoms
+            .iter()
+            .map(|&i| format!("{}{}", elements.get(i).map_or("X", |e| e.symbol()), i + 1))
+            .collect();
+        let value = if atoms.len() == 2 {
+            format!("{value:.3} Å")
+        } else {
+            format!("{value:.1}°")
+        };
+        Some(format!("{} {value}", names.join("–")))
+    }
+
     /// Frames the whole molecule at the next `sync`.
     pub fn reset_view(&mut self) {
         self.fit_pending = true;
@@ -871,7 +1039,13 @@ impl Viewer {
         let new_scene = self.stale == Stale::Scene;
         match (self.stale, &self.molecule) {
             (Stale::Scene, Some(molecule)) => {
-                let (radii, colors, bonds) = style_atoms(self.style, &molecule.topology);
+                let charges = match self.coloring {
+                    Coloring::Charge(set) => {
+                        molecule.charges.get(set).map(|s| s.charges.as_slice())
+                    }
+                    Coloring::Element => None,
+                };
+                let (radii, colors, bonds) = style_atoms(self.style, &molecule.topology, charges);
                 renderer.set_scene(
                     device,
                     SceneData {
@@ -882,6 +1056,7 @@ impl Viewer {
                         bond_radius: self.style.bond_radius(),
                     },
                 );
+                self.radii = radii;
             }
             (Stale::Positions, Some(molecule)) => {
                 renderer.update_positions(queue, &molecule.positions);
@@ -921,6 +1096,21 @@ impl Viewer {
     }
 }
 
+/// The distance of two points, the angle at the middle of three, or the dihedral of four.
+fn measure(points: &[Vec3]) -> Option<f32> {
+    match *points {
+        [a, b] => Some(a.distance(b)),
+        [a, b, c] => Some((a - b).angle_between(c - b).to_degrees()),
+        [a, b, c, d] => {
+            let (b1, b2, b3) = (b - a, c - b, d - c);
+            let (n1, n2) = (b1.cross(b2), b2.cross(b3));
+            let m = n1.cross(b2.normalize());
+            Some(m.dot(n2).atan2(n1.dot(n2)).to_degrees())
+        }
+        _ => None,
+    }
+}
+
 /// The step or time of a frame.
 fn clock_value(clock: &FrameClock, axis: SeriesAxis, frame: usize) -> Option<f64> {
     match axis {
@@ -951,7 +1141,12 @@ fn untyped_radius(style: AtomStyle) -> f32 {
     }
 }
 
-fn style_atoms(style: AtomStyle, topology: &Topology) -> (Vec<f32>, Vec<[u8; 4]>, &[[u32; 2]]) {
+/// Radii, colours and bonds to draw; with charges, colours show them instead of elements.
+fn style_atoms<'a>(
+    style: AtomStyle,
+    topology: &'a Topology,
+    charges: Option<&[f32]>,
+) -> (Vec<f32>, Vec<[u8; 4]>, &'a [[u32; 2]]) {
     let elements = &topology.elements;
     // Whether the atoms have numeric types, as from LAMMPS.
     let typed = topology.types.len() == elements.len() && !topology.types.is_empty();
@@ -972,15 +1167,18 @@ fn style_atoms(style: AtomStyle, topology: &Topology) -> (Vec<f32>, Vec<[u8; 4]>
             _ => radius,
         })
         .collect();
+    // Symmetric about zero, so that white is neutral.
+    let charge_scale = charges.map(|q| q.iter().fold(0.1_f32, |m, c| m.max(c.abs())));
     let colors = elements
         .iter()
         .enumerate()
         .map(|(i, &element)| {
-            let [r, g, b] = match (style, element, typed) {
-                (_, Element::UNKNOWN, true) => {
+            let [r, g, b] = match (charges.zip(charge_scale), style, element, typed) {
+                (Some((q, scale)), ..) => charge_color(q[i], scale),
+                (_, _, Element::UNKNOWN, true) => {
                     TYPE_COLORS[topology.types[i] as usize % TYPE_COLORS.len()]
                 }
-                (AtomStyle::GaussView, _, _) => gaussview_color(element),
+                (_, AtomStyle::GaussView, _, _) => gaussview_color(element),
                 _ => element.color(),
             };
             [r, g, b, 255]
@@ -992,6 +1190,30 @@ fn style_atoms(style: AtomStyle, topology: &Topology) -> (Vec<f32>, Vec<[u8; 4]>
         &topology.bonds
     };
     (radii, colors, bonds)
+}
+
+/// From red for the most negative charge through white to blue for the most positive.
+fn charge_color(charge: f32, scale: f32) -> [u8; 3] {
+    let t = (charge / scale).clamp(-1.0, 1.0);
+    let toward = if t < 0.0 {
+        [215.0, 48.0, 39.0]
+    } else {
+        [49.0, 90.0, 210.0]
+    };
+    let white = 245.0;
+    toward.map(|c: f32| (white + (c - white) * t.abs()).round() as u8)
+}
+
+/// The charge sets of a file, with those of the topology, as from a force field, last.
+fn charge_sets(mut sets: Vec<ChargeSet>, topology: &[f32]) -> Vec<ChargeSet> {
+    if !topology.is_empty() {
+        sets.push(ChargeSet {
+            scheme: "Force field".to_owned(),
+            frame: None,
+            charges: topology.to_vec(),
+        });
+    }
+    sets
 }
 
 /// GaussView's colours where they differ from the usual ones: darker carbon, and hydrogen that
@@ -1083,9 +1305,9 @@ mod tests {
     #[test]
     fn spacefill_has_no_bonds_and_larger_atoms() {
         let topology = Topology::new(vec![Element(6), Element(1)], vec![[0, 1]]);
-        let (ball, _, bonds) = style_atoms(AtomStyle::BallAndStick, &topology);
+        let (ball, _, bonds) = style_atoms(AtomStyle::BallAndStick, &topology, None);
         assert_eq!(bonds, [[0, 1]]);
-        let (fill, _, bonds) = style_atoms(AtomStyle::Spacefill, &topology);
+        let (fill, _, bonds) = style_atoms(AtomStyle::Spacefill, &topology, None);
         assert!(bonds.is_empty());
         assert!(fill[0] > ball[0]);
         assert!(ball[1] > BOND_RADIUS);
@@ -1294,11 +1516,74 @@ mod tests {
     }
 
     #[test]
+    fn measurements_of_water() {
+        let mut viewer = viewer("3\n\nO 0 0 0\nH 0.96 0 0\nH -0.24 0.93 0\n");
+        assert!((viewer.measure(&[0, 1]).unwrap() - 0.96).abs() < 1e-5);
+        let angle = viewer.measure(&[1, 0, 2]).unwrap();
+        assert!((angle - 104.47).abs() < 0.1, "{angle}");
+        viewer.set_measuring(Some(2));
+        viewer.pick_atom(0);
+        viewer.pick_atom(0);
+        assert!(
+            viewer.picked().is_empty(),
+            "picking the last atom again takes it back"
+        );
+        viewer.pick_atom(0);
+        viewer.pick_atom(2);
+        assert_eq!(viewer.measurements(), [vec![0, 2]]);
+        assert_eq!(viewer.measurement_label(&[0, 2]).unwrap(), "O1–H3 0.960 Å");
+        viewer.remove_measurement(0);
+        assert!(viewer.measurements().is_empty());
+    }
+
+    #[test]
+    fn dihedrals_have_a_sign() {
+        let cis = [Vec3::X, Vec3::ZERO, Vec3::Z, Vec3::Z + Vec3::X];
+        assert!(measure(&cis).unwrap().abs() < 1e-3);
+        let trans = [Vec3::X, Vec3::ZERO, Vec3::Z, Vec3::Z - Vec3::X];
+        assert!((measure(&trans).unwrap().abs() - 180.0).abs() < 1e-3);
+        let plus = measure(&[Vec3::X, Vec3::ZERO, Vec3::Z, Vec3::Z + Vec3::Y]).unwrap();
+        let minus = measure(&[Vec3::X, Vec3::ZERO, Vec3::Z, Vec3::Z - Vec3::Y]).unwrap();
+        assert!((plus.abs() - 90.0).abs() < 1e-3 && plus == -minus);
+    }
+
+    #[test]
+    fn picking_the_nearest_atom_along_the_ray() {
+        let viewer = viewer("2\n\nC 0 0 0\nO 0 0 3\n");
+        let from_front = viewer.pick(Vec3::new(0.0, 0.0, 10.0), -Vec3::Z);
+        assert_eq!(from_front, Some(1));
+        assert_eq!(viewer.pick(Vec3::new(5.0, 0.0, 10.0), -Vec3::Z), None);
+    }
+
+    #[test]
+    fn colouring_by_charge() {
+        assert_eq!(charge_color(0.0, 1.0), [245, 245, 245]);
+        assert_eq!(charge_color(-1.0, 1.0), [215, 48, 39]);
+        assert_eq!(charge_color(5.0, 1.0), [49, 90, 210]);
+        let sets = charge_sets(Vec::new(), &[0.4, -0.4]);
+        assert_eq!(sets[0].scheme, "Force field");
+    }
+
+    #[test]
     fn labels() {
-        assert_eq!(Labels::Elements.text(0, Element(6)).as_deref(), Some("C"));
-        assert_eq!(Labels::Numbers.text(4, Element(6)).as_deref(), Some("5"));
-        assert_eq!(Labels::Both.text(4, Element(8)).as_deref(), Some("O5"));
-        assert_eq!(Labels::None.text(0, Element(6)), None);
+        assert_eq!(
+            Labels::Elements.text(0, Element(6), None).as_deref(),
+            Some("C")
+        );
+        assert_eq!(
+            Labels::Numbers.text(4, Element(6), None).as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            Labels::Both.text(4, Element(8), None).as_deref(),
+            Some("O5")
+        );
+        assert_eq!(Labels::None.text(0, Element(6), None), None);
+        assert_eq!(
+            Labels::Charges.text(0, Element(8), Some(-0.345)).as_deref(),
+            Some("-0.34")
+        );
+        assert_eq!(Labels::Charges.text(0, Element(8), None), None);
     }
 
     #[test]

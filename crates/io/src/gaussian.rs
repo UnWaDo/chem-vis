@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, BufReader};
 
-use molviz_core::{CalcResult, Element, Mode, Vibrations};
+use molviz_core::{CalcResult, Element, Excitation, Mode, Vibrations};
 use molviz_vfs::ReadSeek;
 
 use crate::ParseError;
@@ -57,6 +57,11 @@ enum Section {
     ScanPoint(u32),
     FrequencyHeader,
     Frequencies(Vec<f64>),
+    /// A table of charges of one scheme, in the third column.
+    Charges(&'static str),
+    /// Hirshfeld and CM5 charges in one table.
+    Hirshfeld,
+    ExcitedState(u32, Excitation),
 }
 
 fn section(line: &str) -> Option<Section> {
@@ -70,6 +75,41 @@ fn section(line: &str) -> Option<Section> {
     }
     if trimmed.starts_with("Harmonic frequencies") {
         return Some(Section::FrequencyHeader);
+    }
+    match trimmed {
+        "Mulliken charges:"
+        | "Mulliken atomic charges:"
+        | "Mulliken charges and spin densities:" => {
+            return Some(Section::Charges("Mulliken"));
+        }
+        "ESP charges:" => return Some(Section::Charges("ESP")),
+        "APT charges:" => return Some(Section::Charges("APT")),
+        _ => {}
+    }
+    if trimmed.starts_with("Hirshfeld charges, spin densities, dipoles, and CM5 charges") {
+        return Some(Section::Hirshfeld);
+    }
+    // "Excited State   1:      Singlet-A      4.2815 eV  289.58 nm  f=0.0000  <S**2>=0.000"
+    if let Some(rest) = trimmed.strip_prefix("Excited State") {
+        let (number, rest) = rest.split_once(':')?;
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let before = |unit: &str| {
+            let at = fields.iter().position(|f| *f == unit)?;
+            fields.get(at.checked_sub(1)?)?.parse::<f64>().ok()
+        };
+        let strength = fields
+            .iter()
+            .find_map(|f| f.strip_prefix("f="))?
+            .parse()
+            .ok()?;
+        return Some(Section::ExcitedState(
+            number.trim().parse().ok()?,
+            Excitation {
+                energy_ev: before("eV")?,
+                wavelength_nm: before("nm")?,
+                oscillator_strength: strength,
+            },
+        ));
     }
     // "Step number   3 out of a maximum of   20 on scan point     2 out of    11"
     if trimmed.starts_with("Step number") {
@@ -102,6 +142,9 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
     let mut mode_sets: Vec<(usize, Vec<Mode>)> = Vec::new();
     let mut ended = false;
     let mut scan_point = None;
+    // Charges and excited states, with the step they belong to.
+    let mut charge_sets: Vec<(usize, &'static str, Vec<f32>)> = Vec::new();
+    let mut excitations: Vec<(usize, Vec<Excitation>)> = Vec::new();
 
     while let Some(line) = lines.next_line()? {
         match section(line) {
@@ -149,6 +192,36 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
                 }
             }
             Some(Section::End) => ended = true,
+            Some(Section::Charges(scheme)) => {
+                let Some(step) = steps.len().checked_sub(1) else {
+                    continue;
+                };
+                for (scheme, charges) in read_charges(&mut lines, &[(scheme, 0)])? {
+                    charge_sets.push((step, scheme, charges));
+                }
+            }
+            Some(Section::Hirshfeld) => {
+                let Some(step) = steps.len().checked_sub(1) else {
+                    continue;
+                };
+                // Q-H first, Q-CM5 sixth.
+                for (scheme, charges) in read_charges(&mut lines, &[("Hirshfeld", 0), ("CM5", 5)])?
+                {
+                    charge_sets.push((step, scheme, charges));
+                }
+            }
+            Some(Section::ExcitedState(number, state)) => {
+                let Some(step) = steps.len().checked_sub(1) else {
+                    continue;
+                };
+                // State 1 starts the states of a new calculation.
+                if number == 1 || excitations.is_empty() {
+                    excitations.push((step, Vec::new()));
+                }
+                if let Some((_, states)) = excitations.last_mut() {
+                    states.push(state);
+                }
+            }
             // With freq=hpmodes the header comes twice, the first time before the table of high
             // precision; a set that stays empty is dropped.
             Some(Section::FrequencyHeader) => {
@@ -188,6 +261,14 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
         }
         if optimization && frame.is_some() {
             collected.in_optimization();
+        }
+        if frame.is_some() {
+            for (_, scheme, charges) in charge_sets.iter().filter(|c| c.0 == index) {
+                collected.set_charges(scheme, charges.clone());
+            }
+            for (_, states) in excitations.iter().filter(|e| e.0 == index) {
+                collected.set_excitations(states.clone());
+            }
         }
         while let Some((_, modes)) = mode_sets.next_if(|(step, _)| *step == index) {
             if let Some(frame) = frame {
@@ -252,6 +333,39 @@ fn read_orientation(lines: &mut Lines<impl BufRead>) -> Result<Block<Geometry>, 
         positions.push(position);
     }
     Ok(Block::Complete((elements, positions)))
+}
+
+/// Rows of `     1  C   -0.325032 ...` under a line of column names, up to the sum or total;
+/// for each `(scheme, column)` the values of that column of numbers.
+fn read_charges(
+    lines: &mut Lines<impl BufRead>,
+    columns: &[(&'static str, usize)],
+) -> Result<Vec<(&'static str, Vec<f32>)>, ParseError> {
+    let mut sets: Vec<(&'static str, Vec<f32>)> = columns
+        .iter()
+        .map(|&(scheme, _)| (scheme, Vec::new()))
+        .collect();
+    let mut started = false;
+    while let Some(line) = lines.next_line()? {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let is_row = fields.len() >= 3
+            && fields[0].parse::<usize>().is_ok()
+            && fields[1].chars().all(|c| c.is_ascii_alphabetic());
+        if !is_row {
+            if started {
+                break;
+            }
+            // The line of column names.
+            continue;
+        }
+        started = true;
+        for ((_, values), &(_, column)) in sets.iter_mut().zip(columns) {
+            if let Some(value) = fields.get(2 + column).and_then(|f| f.parse().ok()) {
+                values.push(value);
+            }
+        }
+    }
+    Ok(sets)
 }
 
 fn is_ruler(line: &str) -> bool {
@@ -384,6 +498,33 @@ mod tests {
             })
             .collect();
         assert_eq!(sections, ["Optimization [0, 1]", "modes at Some(2)"]);
+    }
+
+    #[test]
+    fn charges_and_excited_states() {
+        let block = " Mulliken charges:\n               1\n     1  O   -0.345678\n     2  H    0.172839\n\
+                     \x20    3  H    0.172839\n Sum of Mulliken charges =  -0.00000\n\
+                     \x20Mulliken charges with hydrogens summed into heavy atoms:\n               1\n\
+                     \x20    1  O    0.000000\n\
+                     \x20Hirshfeld charges, spin densities, dipoles, and CM5 charges using IRadAn=      4:\n\
+                     \x20             Q-H        S-H        Dx         Dy         Dz        Q-CM5\n\
+                     \x20    1  O   -0.30   0.0   0.0   0.0   0.0  -0.60\n\
+                     \x20    2  H    0.15   0.0   0.0   0.0   0.0   0.30\n\
+                     \x20    3  H    0.15   0.0   0.0   0.0   0.0   0.30\n\
+                     \x20      Tot   0.00   0.0   0.0   0.0   0.0   0.00\n\
+                     \x20Excited State   1:      Singlet-A      7.4815 eV  165.72 nm  f=0.0123  <S**2>=0.000\n\
+                     \x20Excited State   2:      Singlet-A      9.1000 eV  136.25 nm  f=0.0800  <S**2>=0.000\n";
+        let at = WATER_OPT_FREQ.find(" Low frequencies").unwrap();
+        let text = format!("{}{block}{}", &WATER_OPT_FREQ[..at], &WATER_OPT_FREQ[at..]);
+        let result = parse(&text).unwrap();
+        let schemes: Vec<&str> = result.charges.iter().map(|c| c.scheme.as_str()).collect();
+        assert_eq!(schemes, ["Mulliken", "Hirshfeld", "CM5"]);
+        assert_eq!(result.charges[0].charges, [-0.345678, 0.172839, 0.172839]);
+        assert_eq!(result.charges[2].charges, [-0.6, 0.3, 0.3]);
+        let states = result.excitations.unwrap().states;
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[1].energy_ev, 9.1);
+        assert_eq!(states[1].oscillator_strength, 0.08);
     }
 
     #[test]

@@ -8,8 +8,9 @@ mod typemap;
 pub use bonds::detect_bonds;
 pub use element::Element;
 pub use model::{
-    CalcResult, Cell, Frame, FrameClock, FrameSet, FrameSetKind, InMemoryTrajectory, Mode, Section,
-    Series, SeriesAxis, SourceError, Topology, TrajectorySource, Vibrations,
+    CalcResult, Cell, ChargeSet, Excitation, Excitations, Frame, FrameClock, FrameSet,
+    FrameSetKind, InMemoryTrajectory, Mode, Section, Series, SeriesAxis, SourceError, Topology,
+    TrajectorySource, Vibrations,
 };
 pub use typemap::{TypeInfo, TypeMap};
 

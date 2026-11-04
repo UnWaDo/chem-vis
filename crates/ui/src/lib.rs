@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu::{self, WgpuConfiguration, WgpuSetup};
 use glam::Vec3;
-use molviz_app::{AtomStyle, Labels, Viewer};
+use molviz_app::{AtomStyle, Coloring, Labels, Viewer};
 use molviz_core::{Element, KCAL_PER_HARTREE, Section};
 use molviz_render::{OrbitCamera, SceneRenderer};
 
@@ -123,6 +123,10 @@ pub struct MolvizApp {
     spectrum: bool,
     /// The window with the elements of numeric atom types.
     atom_types: bool,
+    /// The window with the UV-Vis spectrum, and the widths of the bands of both spectra.
+    uv_spectrum: bool,
+    ir_width: f64,
+    uv_width: f64,
     /// Which of the logged quantities the plot shows.
     series_choice: usize,
     panel_tab: PanelTab,
@@ -184,6 +188,9 @@ impl MolvizApp {
             drawer: false,
             spectrum: false,
             atom_types: false,
+            uv_spectrum: false,
+            ir_width: widgets::IR_BAND_WIDTH,
+            uv_width: widgets::UV_BAND_WIDTH,
             series_choice: 0,
             panel_tab: PanelTab::Sections,
             preset_name: String::new(),
@@ -363,7 +370,11 @@ impl MolvizApp {
 
     /// Choosing the labels shown takes the old ones away; choosing them again hides them.
     fn view_menu(&mut self, ui: &mut egui::Ui) {
+        let has_charges = !self.viewer.charge_sets().is_empty();
         for choice in Labels::CHOICES {
+            if choice == Labels::Charges && !has_charges {
+                continue;
+            }
             let on = self.viewer.labels == choice;
             if ui.selectable_label(on, choice.label()).clicked() {
                 self.viewer.labels = if on { Labels::None } else { choice };
@@ -373,6 +384,26 @@ impl MolvizApp {
         if self.viewer.cell().is_some() {
             ui.separator();
             ui.checkbox(&mut self.viewer.show_cell, "Cell");
+        }
+        let schemes: Vec<String> = self
+            .viewer
+            .charge_sets()
+            .iter()
+            .map(|s| s.scheme.clone())
+            .collect();
+        if !schemes.is_empty() {
+            ui.separator();
+            ui.weak("Color by");
+            let mut coloring = self.viewer.coloring();
+            ui.selectable_value(&mut coloring, Coloring::Element, "Element");
+            for (index, scheme) in schemes.iter().enumerate() {
+                ui.selectable_value(
+                    &mut coloring,
+                    Coloring::Charge(index),
+                    format!("{scheme} charges"),
+                );
+            }
+            self.viewer.set_coloring(coloring);
         }
     }
 
@@ -401,6 +432,49 @@ impl MolvizApp {
         {
             ui.close();
         }
+        if self.viewer.excitations().is_some()
+            && ui
+                .checkbox(&mut self.uv_spectrum, "UV-Vis spectrum")
+                .on_hover_text("Of the excited states")
+                .changed()
+        {
+            ui.close();
+        }
+        ui.separator();
+        ui.weak("Measure: click atoms");
+        ui.horizontal(|ui| {
+            let mut measuring = self.viewer.measuring();
+            for (atoms, label) in [(2, "Distance"), (3, "Angle"), (4, "Dihedral")] {
+                let on = measuring == Some(atoms);
+                if ui.selectable_label(on, label).clicked() {
+                    measuring = if on { None } else { Some(atoms) };
+                }
+            }
+            if measuring != self.viewer.measuring() {
+                self.viewer.set_measuring(measuring);
+            }
+        });
+        let labels: Vec<String> = self
+            .viewer
+            .measurements()
+            .iter()
+            .filter_map(|m| self.viewer.measurement_label(m))
+            .collect();
+        let mut removed = None;
+        for (index, label) in labels.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(label);
+                if ui.small_button("×").clicked() {
+                    removed = Some(index);
+                }
+            });
+        }
+        if let Some(index) = removed {
+            self.viewer.remove_measurement(index);
+        }
+        if !labels.is_empty() && ui.button("Clear measurements").clicked() {
+            self.viewer.clear_measurements();
+        }
         if !self.viewer.atom_types().is_empty()
             && ui
                 .checkbox(&mut self.atom_types, "Atom types")
@@ -409,6 +483,39 @@ impl MolvizApp {
         {
             ui.close();
         }
+    }
+
+    /// The UV-Vis spectrum of the excited states, in a window of its own.
+    fn uv_window(&mut self, ui: &egui::Ui) {
+        if !self.uv_spectrum {
+            return;
+        }
+        let Some(states) = self.viewer.excitations().map(|e| e.states.clone()) else {
+            self.uv_spectrum = false;
+            return;
+        };
+        let context = ui.ctx().clone();
+        let content = context.content_rect();
+        let width = (content.width() - 24.0).min(620.0);
+        let mut open = true;
+        let sigma = &mut self.uv_width;
+        egui::Window::new("UV-Vis spectrum")
+            .open(&mut open)
+            .default_size([width, 300.0])
+            .default_pos(content.left_top() + vec2(24.0, 80.0))
+            .resizable(true)
+            .constrain_to(content)
+            .show(&context, |ui| {
+                ui.add(
+                    egui::Slider::new(sigma, 0.02..=1.0)
+                        .logarithmic(true)
+                        .text("band width (σ), eV")
+                        .fixed_decimals(2),
+                );
+                let size = ui.available_size().max(vec2(240.0, 160.0));
+                widgets::uv_spectrum(ui, &states, *sigma, size);
+            });
+        self.uv_spectrum = open;
     }
 
     /// The IR spectrum in a window of its own; a click on a line animates that mode.
@@ -429,8 +536,19 @@ impl MolvizApp {
             .constrain_to(content)
             .show(&context, |ui| match self.viewer.vibrations() {
                 Some(vibrations) => {
+                    ui.add(
+                        egui::Slider::new(&mut self.ir_width, 2.0..=100.0)
+                            .text("band width, cm-1")
+                            .fixed_decimals(0),
+                    );
                     let size = ui.available_size().max(vec2(240.0, 160.0));
-                    picked = ir_spectrum(ui, &vibrations.modes, self.viewer.mode(), size);
+                    picked = ir_spectrum(
+                        ui,
+                        &vibrations.modes,
+                        self.viewer.mode(),
+                        self.ir_width,
+                        size,
+                    );
                 }
                 None => {
                     ui.label("Choose a set of frequencies among the sections.");
@@ -838,6 +956,70 @@ impl MolvizApp {
             self.draw_cell(ui, rect, options.background);
         }
         self.draw_labels(ui, rect, time, options.background);
+        self.draw_measurements(ui, rect, time, options.background);
+    }
+
+    /// The atoms picked and the measurements made, with their values, over the scene.
+    fn draw_measurements(&self, ui: &egui::Ui, rect: Rect, time: f64, background: [u8; 3]) {
+        let picked = self.viewer.picked();
+        let measurements = self.viewer.measurements();
+        if picked.is_empty() && measurements.is_empty() && self.viewer.measuring().is_none() {
+            return;
+        }
+        let positions = self.viewer.displayed_positions(time);
+        let camera = &self.viewer.camera;
+        let at = |i: usize| screen_point_unclipped(camera, *positions.get(i)?, rect);
+        let painter = ui.painter_at(rect);
+        let light = background.iter().map(|&c| u32::from(c)).sum::<u32>() > 3 * 128;
+        let text = if light {
+            Color32::from_gray(20)
+        } else {
+            Color32::from_gray(240)
+        };
+        let accent = Color32::from_rgb(255, 170, 40);
+        let font = FontId::proportional(if self.touch { 15.0 } else { 13.0 });
+        for atoms in measurements {
+            let points: Option<Vec<egui::Pos2>> = atoms.iter().map(|&i| at(i)).collect();
+            let Some(points) = points else { continue };
+            for pair in points.windows(2) {
+                painter.add(egui::Shape::dashed_line(
+                    &[pair[0], pair[1]],
+                    egui::Stroke::new(1.5, accent),
+                    5.0,
+                    4.0,
+                ));
+            }
+            let center =
+                points.iter().fold(Vec2::ZERO, |s, p| s + p.to_vec2()) / points.len() as f32;
+            if let Some(value) = self.viewer.measurement_value(atoms) {
+                painter.text(
+                    center.to_pos2() + vec2(0.0, -10.0),
+                    Align2::CENTER_BOTTOM,
+                    value,
+                    font.clone(),
+                    text,
+                );
+            }
+        }
+        for &i in picked {
+            if let Some(p) = at(i) {
+                painter.circle_stroke(p, 9.0, egui::Stroke::new(2.0, accent));
+            }
+        }
+        if let Some(needed) = self.viewer.measuring() {
+            let what = match needed {
+                2 => "a distance",
+                3 => "an angle",
+                _ => "a dihedral",
+            };
+            painter.text(
+                rect.center_top() + vec2(0.0, 8.0),
+                Align2::CENTER_TOP,
+                format!("Click atoms for {what}: {} of {needed}", picked.len()),
+                font,
+                text,
+            );
+        }
     }
 
     /// The twelve edges of the periodic cell, over the scene.
@@ -997,7 +1179,7 @@ impl MolvizApp {
         let camera = &self.viewer.camera;
         for (index, (&element, &position)) in elements.iter().zip(&positions).enumerate() {
             let (Some(label), Some(at)) = (
-                labels.text(index, element),
+                labels.text(index, element, self.viewer.charge(index)),
                 screen_point(camera, position, rect),
             ) else {
                 continue;
@@ -1075,6 +1257,20 @@ impl MolvizApp {
         let space = free_keys && ui.input(|input| input.key_pressed(egui::Key::Space));
         if response.double_clicked() || space {
             self.viewer.reset_view();
+        }
+        // While measuring, a click picks the atom under it.
+        if self.viewer.measuring().is_some()
+            && response.clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let ndc = glam::Vec2::new(
+                (pointer.x - rect.left()) / rect.width() * 2.0 - 1.0,
+                1.0 - (pointer.y - rect.top()) / rect.height() * 2.0,
+            );
+            let (origin, direction) = self.viewer.camera.ray(ndc, rect.width() / rect.height());
+            if let Some(atom) = self.viewer.pick(origin, direction) {
+                self.viewer.pick_atom(atom);
+            }
         }
         if !self.touch && move_by_keys(ui, &mut self.viewer.camera, rect.height()) {
             ui.ctx().request_repaint();
@@ -1273,6 +1469,7 @@ impl MolvizApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
         self.spectrum_window(ui);
+        self.uv_window(ui);
         self.atom_types_window(ui);
         if access == SectionsAccess::Drawer {
             self.drawer(ui);

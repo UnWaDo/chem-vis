@@ -59,10 +59,16 @@ fn corpus() {
                     .iter()
                     .filter(|e| **e == molviz_core::Element::UNKNOWN)
                     .count();
+                for set in &result.charges {
+                    assert_eq!(set.charges.len(), result.topology.elements.len());
+                }
+                let schemes: Vec<&str> = result.charges.iter().map(|c| c.scheme.as_str()).collect();
                 outline.push(format!(
-                    "{} bonds, {unknown} unknown, {} series",
+                    "{} bonds, {unknown} unknown, {} series, charges [{}], {} excited states",
                     result.topology.bonds.len(),
-                    result.series.len()
+                    result.series.len(),
+                    schemes.join(" "),
+                    result.excitations.as_ref().map_or(0, |e| e.states.len())
                 ));
                 println!(
                     "ok\t{format:?}\t{} atoms\t{frames} frames\t{energies} energies\t{modes} modes\t{sets} sets\t{} sections\t{}\t{}",

@@ -105,8 +105,12 @@ pub fn section_labels(sections: &[Section]) -> Vec<String> {
         .collect()
 }
 
-/// Full width at half maximum of the band drawn around each line, in cm-1.
-const BAND_WIDTH: f64 = 20.0;
+/// Full width at half maximum of the IR bands, in cm-1, unless the user sets it.
+pub const IR_BAND_WIDTH: f64 = 20.0;
+/// Standard deviation of the UV-Vis bands, in eV, unless the user sets it.
+pub const UV_BAND_WIDTH: f64 = 0.2;
+/// Electron volts times nanometres.
+const EV_NM: f64 = 1_239.841_98;
 /// How close to a line, in points, a click or the pointer picks it.
 const LINE_PICK_DISTANCE: f32 = 8.0;
 
@@ -116,6 +120,7 @@ pub fn ir_spectrum(
     ui: &mut egui::Ui,
     modes: &[Mode],
     current: Option<usize>,
+    band_width: f64,
     size: egui::Vec2,
 ) -> Option<usize> {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -144,7 +149,7 @@ pub fn ir_spectrum(
     let highest_frequency = lines.iter().map(|l| l.1).fold(0.0, f64::max);
     let top = ((highest_frequency + 200.0) / 500.0).ceil() * 500.0;
     let x = |frequency: f64| plot.left() + plot.width() * ((top - frequency) / top) as f32;
-    let half_width = BAND_WIDTH / 2.0;
+    let half_width = band_width.max(1.0) / 2.0;
     let band = |frequency: f64| -> f64 {
         lines
             .iter()
@@ -334,6 +339,142 @@ fn short(value: f64) -> String {
     format!("{value:.digits$}")
 }
 
+/// The UV-Vis spectrum of excited states against wavelength: a line for each state as high as its
+/// oscillator strength, and Gaussian bands of `sigma` eV, scaled to the highest line.
+pub fn uv_spectrum(
+    ui: &mut egui::Ui,
+    states: &[molviz_core::Excitation],
+    sigma: f64,
+    size: egui::Vec2,
+) {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter_at(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 4.0, visuals.extreme_bg_color);
+    let states: Vec<_> = states.iter().filter(|s| s.energy_ev > 0.0).collect();
+    if states.is_empty() {
+        return;
+    }
+    let font = FontId::proportional(11.0);
+    let plot = Rect::from_min_max(rect.min + vec2(52.0, 28.0), rect.max - vec2(10.0, 22.0));
+    let (shortest, longest) = states
+        .iter()
+        .fold((f64::INFINITY, 0.0_f64), |(s, l), state| {
+            let nm = EV_NM / state.energy_ev;
+            (s.min(nm), l.max(nm))
+        });
+    let low = ((shortest - 50.0) / 50.0).floor().max(1.0) * 50.0;
+    let high = ((longest + 80.0) / 50.0).ceil() * 50.0;
+    let x = |nm: f64| plot.left() + plot.width() * ((nm - low) / (high - low)) as f32;
+    let sigma = sigma.max(0.01);
+    let band = |nm: f64| -> f64 {
+        let energy = EV_NM / nm;
+        states
+            .iter()
+            .map(|s| {
+                s.oscillator_strength
+                    * (-(energy - s.energy_ev).powi(2) / (2.0 * sigma * sigma)).exp()
+            })
+            .sum()
+    };
+    let samples: Vec<(f32, f64)> = (0..=plot.width() as usize)
+        .map(|i| {
+            let nm = low + (high - low) * f64::from(i as f32 / plot.width());
+            (plot.left() + i as f32, band(nm))
+        })
+        .collect();
+    let strongest = states
+        .iter()
+        .map(|s| s.oscillator_strength)
+        .fold(0.0, f64::max)
+        .max(1e-9);
+    let envelope_top = samples.iter().map(|s| s.1).fold(0.0, f64::max).max(1e-9);
+    let y = |value: f64| plot.bottom() - plot.height() * (value / (strongest * 1.08)) as f32;
+
+    let grid = Stroke::new(1.0, visuals.weak_text_color().gamma_multiply(0.25));
+    let step = if high - low > 400.0 { 100.0 } else { 50.0 };
+    let mut tick = (low / step).ceil() * step;
+    while tick <= high {
+        let at = x(tick);
+        painter.line_segment([pos2(at, plot.top()), pos2(at, plot.bottom())], grid);
+        painter.text(
+            pos2(at, plot.bottom() + 3.0),
+            Align2::CENTER_TOP,
+            format!("{tick:.0}"),
+            font.clone(),
+            visuals.weak_text_color(),
+        );
+        tick += step;
+    }
+    let weak = visuals.weak_text_color();
+    painter.text(
+        rect.left_top() + vec2(6.0, 3.0),
+        Align2::LEFT_TOP,
+        "oscillator strength",
+        font.clone(),
+        weak,
+    );
+    painter.text(
+        rect.right_top() + vec2(-8.0, 3.0),
+        Align2::RIGHT_TOP,
+        "wavelength, nm",
+        font.clone(),
+        weak,
+    );
+    painter.text(
+        pos2(plot.left() - 6.0, plot.top()),
+        Align2::RIGHT_CENTER,
+        format!("{:.3}", strongest * 1.08),
+        font.clone(),
+        weak,
+    );
+    painter.text(
+        pos2(plot.left() - 6.0, plot.bottom()),
+        Align2::RIGHT_CENTER,
+        "0",
+        font.clone(),
+        weak,
+    );
+
+    // The bands as tall as the strongest line, to compare shapes rather than units.
+    let envelope: Vec<_> = samples
+        .iter()
+        .map(|&(px, v)| pos2(px, y(v / envelope_top * strongest)))
+        .collect();
+    painter.line(envelope, Stroke::new(1.5, PLOT_COLOR));
+    for state in &states {
+        let at = x(EV_NM / state.energy_ev);
+        painter.line_segment(
+            [
+                pos2(at, plot.bottom()),
+                pos2(at, y(state.oscillator_strength)),
+            ],
+            Stroke::new(1.0, visuals.text_color().gamma_multiply(0.6)),
+        );
+    }
+    if let Some(pointer) = response.hover_pos()
+        && let Some(state) = states
+            .iter()
+            .map(|s| ((x(EV_NM / s.energy_ev) - pointer.x).abs(), s))
+            .filter(|(d, _)| *d < LINE_PICK_DISTANCE)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, s)| s)
+    {
+        painter.text(
+            pos2(pointer.x, plot.top() - 2.0),
+            Align2::CENTER_BOTTOM,
+            format!(
+                "{:.1} nm, {:.3} eV, f = {:.4}",
+                EV_NM / state.energy_ev,
+                state.energy_ev,
+                state.oscillator_strength
+            ),
+            font,
+            visuals.strong_text_color(),
+        );
+    }
+}
+
 /// "1 mode", "3 modes".
 fn count(n: usize, unit: &str) -> String {
     if n == 1 {
@@ -446,7 +587,7 @@ mod tests {
             context
                 .run_ui(input, |ui| {
                     origin = ui.next_widget_position();
-                    if let Some(mode) = ir_spectrum(ui, modes, None, size) {
+                    if let Some(mode) = ir_spectrum(ui, modes, None, IR_BAND_WIDTH, size) {
                         picked = Some(mode);
                     }
                 })

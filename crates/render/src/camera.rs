@@ -73,6 +73,15 @@ impl OrbitCamera {
         perspective(aspect, near, self.distance + extent)
     }
 
+    /// The ray from the camera through a point of the screen, in normalised device coordinates:
+    /// where it starts, on the near plane, and its direction, in world space.
+    pub fn ray(&self, screen: Vec2, aspect: f32) -> (Vec3, Vec3) {
+        let inverse = (self.projection(aspect) * self.view()).inverse();
+        let near = inverse.project_point3(screen.extend(0.0));
+        let far = inverse.project_point3(screen.extend(1.0));
+        (near, (far - near).normalize())
+    }
+
     /// Where a world point appears, in normalised device coordinates.
     pub fn to_screen(&self, point: Vec3, aspect: f32) -> Vec2 {
         let clip = self.projection(aspect) * self.view() * point.extend(1.0);
@@ -148,6 +157,17 @@ mod tests {
         camera.roll(std::f32::consts::FRAC_PI_2);
         // The top of the screen goes to the right.
         assert!(camera.to_screen(Vec3::new(1.0, 7.0, 3.0), 1.0).x > 0.0);
+    }
+
+    #[test]
+    fn a_ray_through_the_screen_point_of_a_world_point_passes_it() {
+        let mut camera = camera();
+        camera.rotate(0.4, -0.3);
+        let point = Vec3::new(2.0, 3.0, 1.0);
+        let (origin, direction) = camera.ray(camera.to_screen(point, 1.5), 1.5);
+        let along = (point - origin).dot(direction);
+        assert!(along > 0.0);
+        assert!((origin + direction * along - point).length() < 1e-3);
     }
 
     #[test]

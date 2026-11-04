@@ -101,6 +101,33 @@ pub struct CalcResult {
     pub series: Vec<Series>,
     /// What the files say about the numeric atom types, for choosing their elements.
     pub type_table: BTreeMap<u32, TypeInfo>,
+    /// Partial charges by scheme, the last of each the file prints.
+    pub charges: Vec<ChargeSet>,
+    /// Excited states, as from TD-DFT; the last set the file prints.
+    pub excitations: Option<Excitations>,
+}
+
+/// Partial charges of one scheme, such as Mulliken, in elementary charges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChargeSet {
+    pub scheme: String,
+    /// The frame they were computed for.
+    pub frame: Option<usize>,
+    pub charges: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Excitations {
+    pub frame: Option<usize>,
+    pub states: Vec<Excitation>,
+}
+
+/// A vertical excitation from the ground state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Excitation {
+    pub energy_ev: f64,
+    pub wavelength_nm: f64,
+    pub oscillator_strength: f64,
 }
 
 impl CalcResult {
@@ -123,6 +150,8 @@ impl CalcResult {
             clock: FrameClock::default(),
             series: Vec::new(),
             type_table: BTreeMap::new(),
+            charges: Vec::new(),
+            excitations: None,
         }
     }
 
