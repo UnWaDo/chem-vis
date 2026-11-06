@@ -1738,6 +1738,39 @@ impl MolvizApp {
         if !self.touch && move_by_keys(ui, &mut self.viewer.camera, rect.height()) {
             ui.ctx().request_repaint();
         }
+        let steps = arrow_steps(ui);
+        if steps != 0 {
+            self.step(steps);
+        }
+    }
+
+    /// Goes `steps` modes on in a set of frequencies, or frames on in the frames in view, as an
+    /// optimization or a scan; stops at either end.
+    fn step(&mut self, steps: i32) {
+        if let Some(vibrations) = self.viewer.vibrations() {
+            let last = vibrations.modes.len() as i32 - 1;
+            if last < 0 {
+                return;
+            }
+            let next = match self.viewer.mode() {
+                Some(mode) => (mode as i32 + steps).clamp(0, last),
+                None if steps > 0 => steps - 1,
+                None => return,
+            };
+            self.viewer.set_mode(Some(next.clamp(0, last) as usize));
+            return;
+        }
+        let Some(frames) = self.viewer.frames_in_view().map(|set| set.frames.clone()) else {
+            return;
+        };
+        let Some(position) = frames.iter().position(|&f| f == self.viewer.frame()) else {
+            return;
+        };
+        let next = (position as i32 + steps).clamp(0, frames.len() as i32 - 1) as usize;
+        if next != position {
+            self.viewer.set_frame(frames[next]);
+        }
+        self.player.playing = false;
     }
 }
 
@@ -1924,17 +1957,18 @@ fn screen_point_unclipped(camera: &OrbitCamera, point: Vec3, rect: Rect) -> Opti
     })
 }
 
-/// Arrows rotate, Ctrl and arrows move, + and − zoom, while the keys are held. Not while a widget
-/// has the focus: then the arrows are its own. Returns whether the camera moved.
+/// Shift and arrows rotate, Ctrl and arrows move, + and − zoom, while the keys are held. Not while
+/// a widget has the focus: then the arrows are its own. Returns whether the camera moved.
 fn move_by_keys(ui: &egui::Ui, camera: &mut OrbitCamera, height: f32) -> bool {
     if ui.memory(|memory| memory.focused().is_some()) {
         return false;
     }
-    let (dt, command, [left, right, up, down, zoom_in, zoom_out]) = ui.input(|input| {
+    let (dt, command, shift, [left, right, up, down, zoom_in, zoom_out]) = ui.input(|input| {
         let held = |keys: &[egui::Key]| keys.iter().any(|&key| input.key_down(key));
         (
             input.stable_dt.min(0.1),
             input.modifiers.command,
+            input.modifiers.shift,
             [
                 held(&[egui::Key::ArrowLeft]),
                 held(&[egui::Key::ArrowRight]),
@@ -1946,18 +1980,42 @@ fn move_by_keys(ui: &egui::Ui, camera: &mut OrbitCamera, height: f32) -> bool {
         )
     });
     let axis = |negative: bool, positive: bool| f32::from(positive) - f32::from(negative);
-    let (x, y, z) = (axis(left, right), axis(up, down), axis(zoom_out, zoom_in));
+    // Arrows alone step through frames and modes.
+    let arrows = command || shift;
+    let (x, y) = if arrows {
+        (axis(left, right), axis(up, down))
+    } else {
+        (0.0, 0.0)
+    };
+    let z = axis(zoom_out, zoom_in);
     if x == 0.0 && y == 0.0 && z == 0.0 {
         return false;
     }
     if command {
         let step = KEY_PAN_SPEED * height * dt;
         camera.pan(x * step, y * step, height);
-    } else {
+    } else if shift {
         camera.rotate(x * KEY_ROTATE_SPEED * dt, y * KEY_ROTATE_SPEED * dt);
     }
     camera.zoom((z * KEY_ZOOM_SPEED * dt).exp());
     true
+}
+
+/// Presses of the arrows without modifiers, repeats included: right and down count forward, left
+/// and up back. Not while a widget has the focus.
+fn arrow_steps(ui: &egui::Ui) -> i32 {
+    if ui.memory(|memory| memory.focused().is_some()) {
+        return 0;
+    }
+    ui.input(|input| {
+        if input.modifiers.any() {
+            return 0;
+        }
+        let presses = |key| input.num_presses(key) as i32;
+        presses(egui::Key::ArrowRight) + presses(egui::Key::ArrowDown)
+            - presses(egui::Key::ArrowLeft)
+            - presses(egui::Key::ArrowUp)
+    })
 }
 
 impl eframe::App for MolvizApp {
@@ -2089,11 +2147,12 @@ mod tests {
     }
 
     #[test]
-    fn arrows_rotate_and_ctrl_arrows_move() {
+    fn shift_arrows_rotate_and_ctrl_arrows_move() {
         let still = OrbitCamera::default();
-        let turned = keys(egui::Key::ArrowRight, egui::Modifiers::NONE);
+        let turned = keys(egui::Key::ArrowRight, egui::Modifiers::SHIFT);
         assert_ne!(turned.rotation, still.rotation);
         assert_eq!(turned.target, still.target);
+        assert_eq!(keys(egui::Key::ArrowRight, egui::Modifiers::NONE), still);
 
         let moved = keys(egui::Key::ArrowRight, egui::Modifiers::COMMAND);
         assert_eq!(moved.rotation, still.rotation);
@@ -2102,6 +2161,41 @@ mod tests {
 
         let zoomed = keys(egui::Key::Plus, egui::Modifiers::NONE);
         assert!(zoomed.distance < still.distance);
+    }
+
+    #[test]
+    fn arrows_alone_count_steps() {
+        let context = egui::Context::default();
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let run = |events: Vec<egui::Event>| {
+            let mut steps = 0;
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            context
+                .run_ui(input, |ui| steps = arrow_steps(ui))
+                .drop_without_applying_deltas();
+            steps
+        };
+        let none = egui::Modifiers::NONE;
+        assert_eq!(run(vec![press(egui::Key::ArrowRight, none)]), 1);
+        let back = vec![
+            press(egui::Key::ArrowLeft, none),
+            press(egui::Key::ArrowUp, none),
+        ];
+        assert_eq!(run(back), -2);
+        let shifted = vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+            press(egui::Key::ArrowRight, egui::Modifiers::SHIFT),
+        ];
+        assert_eq!(run(shifted), 0);
     }
 
     #[test]
