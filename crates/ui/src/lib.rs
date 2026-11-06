@@ -1297,14 +1297,17 @@ impl MolvizApp {
         if self.viewer.show_cell {
             self.draw_cell(ui, rect, options.background);
         }
-        self.draw_labels(ui, rect, time, options.background);
-        self.draw_measurements(ui, rect, time, options.background);
+        // Labels over the lines of measurements, and the values of measurements where labels
+        // leave room.
+        self.draw_measurements(ui, rect, time);
+        let placed = self.draw_labels(ui, rect, time, options.background);
+        self.draw_measurement_values(ui, rect, time, options.background, placed);
         self.selection_bar(ui, rect);
     }
 
     /// The atoms selected, numbered, and the measurements kept, with their values, over the
     /// scene.
-    fn draw_measurements(&self, ui: &egui::Ui, rect: Rect, time: f64, background: [u8; 3]) {
+    fn draw_measurements(&self, ui: &egui::Ui, rect: Rect, time: f64) {
         let selection = self.viewer.selection();
         let measurements = self.viewer.measurements();
         if selection.is_empty() && measurements.is_empty() {
@@ -1314,9 +1317,7 @@ impl MolvizApp {
         let camera = &self.viewer.camera;
         let at = |i: usize| screen_point_unclipped(camera, *positions.get(i)?, rect);
         let painter = ui.painter_at(rect);
-        let text = label_color(background);
         let accent = Color32::from_rgb(255, 150, 20);
-        let font = FontId::proportional(if self.touch { 15.0 } else { 13.0 });
         let dashed = |points: &[egui::Pos2], color| {
             for pair in points.windows(2) {
                 painter.add(egui::Shape::dashed_line(
@@ -1331,17 +1332,6 @@ impl MolvizApp {
             let points: Option<Vec<egui::Pos2>> = atoms.iter().map(|&i| at(i)).collect();
             let Some(points) = points else { continue };
             dashed(&points, accent);
-            let center =
-                points.iter().fold(Vec2::ZERO, |s, p| s + p.to_vec2()) / points.len() as f32;
-            if let Some(value) = self.viewer.measurement_value(atoms) {
-                painter.text(
-                    center.to_pos2() + vec2(0.0, -10.0),
-                    Align2::CENTER_BOTTOM,
-                    value,
-                    font.clone(),
-                    text,
-                );
-            }
         }
         let points: Vec<egui::Pos2> = selection.iter().filter_map(|&i| at(i)).collect();
         let selected = Color32::from_rgb(0, 190, 255);
@@ -1538,25 +1528,135 @@ impl MolvizApp {
         }
     }
 
-    fn draw_labels(&self, ui: &egui::Ui, rect: Rect, time: f64, background: [u8; 3]) {
+    /// Labels of the atoms in sight; returns where they went.
+    fn draw_labels(&self, ui: &egui::Ui, rect: Rect, time: f64, background: [u8; 3]) -> Vec<Rect> {
         let labels = self.viewer.labels;
         let elements = self.viewer.elements();
         if labels == Labels::None || elements.len() > MAX_LABELS {
-            return;
+            return Vec::new();
         }
         let text = label_color(background);
         let font = FontId::proportional(if self.touch { 15.0 } else { 14.0 });
         let painter = ui.painter_at(rect);
         let positions = self.viewer.displayed_positions(time);
         let camera = &self.viewer.camera;
-        for (index, (&element, &position)) in elements.iter().zip(&positions).enumerate() {
+        let shown = unhidden_atoms(camera, &positions, self.viewer.atom_radii(), rect);
+        let eye = camera.target + camera.rotation.inverse() * Vec3::new(0.0, 0.0, camera.distance);
+        // Nearest first: a label that would run into one already placed, as where atoms overlap
+        // on screen, is left out, so that the atom in front keeps its own.
+        let mut order: Vec<usize> = (0..elements.len().min(positions.len()))
+            .filter(|&i| shown.get(i).copied().unwrap_or(true))
+            .collect();
+        // By the near surface: a large atom covers a small one with a nearer centre.
+        let radii = self.viewer.atom_radii();
+        let near = |i: usize| positions[i].distance(eye) - radii.get(i).copied().unwrap_or(0.0);
+        order.sort_by(|&a, &b| near(a).total_cmp(&near(b)));
+        // Of two atoms whose labels collide, the one on top where they overlap keeps its label.
+        let aspect = rect.width() / rect.height();
+        let in_front = |a: usize, b: usize, pa: egui::Pos2, pb: egui::Pos2| {
+            let middle = pa + (pb - pa) * 0.5;
+            let ndc = glam::Vec2::new(
+                (middle.x - rect.left()) / rect.width() * 2.0 - 1.0,
+                1.0 - (middle.y - rect.top()) / rect.height() * 2.0,
+            );
+            let (origin, direction) = camera.ray(ndc, aspect);
+            let hit = |i: usize| {
+                let r = radii.get(i).copied().unwrap_or(0.0);
+                let to = positions[i] - origin;
+                let along = to.dot(direction);
+                let miss2 = to.length_squared() - along * along;
+                if miss2 <= r * r {
+                    along - (r * r - miss2).sqrt()
+                } else {
+                    // Not under the ray: as far as its nearest point would be.
+                    near(i) + (miss2.sqrt() - r)
+                }
+            };
+            hit(a) < hit(b)
+        };
+        let mut placed: Vec<(Rect, usize, egui::Pos2, std::sync::Arc<egui::Galley>)> = Vec::new();
+        for index in order {
             let (Some(label), Some(at)) = (
-                labels.text(index, element, self.viewer.charge(index)),
-                screen_point(camera, position, rect),
+                labels.text(index, elements[index], self.viewer.charge(index)),
+                screen_point(camera, positions[index], rect),
             ) else {
                 continue;
             };
-            painter.text(at, Align2::CENTER_CENTER, &label, font.clone(), text);
+            let galley = painter.layout_no_wrap(label, font.clone(), text);
+            let area = Rect::from_center_size(at, galley.size());
+            let clashes: Vec<usize> = placed
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| other.0.shrink(1.0).intersects(area))
+                .map(|(k, _)| k)
+                .collect();
+            if clashes
+                .iter()
+                .all(|&k| in_front(index, placed[k].1, at, placed[k].2))
+            {
+                for k in clashes.into_iter().rev() {
+                    placed.remove(k);
+                }
+                placed.push((area, index, at, galley));
+            }
+        }
+        for (area, _, _, galley) in &placed {
+            painter.galley(area.min, galley.clone(), text);
+        }
+        let placed: Vec<Rect> = placed.into_iter().map(|p| p.0).collect();
+        placed
+    }
+
+    /// The values of the measurements kept, beside their lines where no label or other value
+    /// is, on a backing that keeps them readable over atoms.
+    fn draw_measurement_values(
+        &self,
+        ui: &egui::Ui,
+        rect: Rect,
+        time: f64,
+        background: [u8; 3],
+        mut placed: Vec<Rect>,
+    ) {
+        let measurements = self.viewer.measurements();
+        if measurements.is_empty() {
+            return;
+        }
+        let positions = self.viewer.displayed_positions(time);
+        let camera = &self.viewer.camera;
+        let painter = ui.painter_at(rect);
+        let text = label_color(background);
+        let [r, g, b] = background;
+        let backing = Color32::from_rgba_unmultiplied(r, g, b, 210);
+        let font = FontId::proportional(if self.touch { 15.0 } else { 13.0 });
+        for atoms in measurements {
+            let points: Option<Vec<egui::Pos2>> = atoms
+                .iter()
+                .map(|&i| screen_point_unclipped(camera, *positions.get(i)?, rect))
+                .collect();
+            let (Some(points), Some(value)) = (points, self.viewer.measurement_value(atoms)) else {
+                continue;
+            };
+            let center =
+                points.iter().fold(Vec2::ZERO, |s, p| s + p.to_vec2()) / points.len() as f32;
+            let galley = painter.layout_no_wrap(value, font.clone(), text);
+            let size = galley.size() + vec2(6.0, 2.0);
+            let step = size.y * 0.5 + 8.0;
+            let candidates = [
+                vec2(0.0, -step),
+                vec2(0.0, step),
+                vec2(size.x * 0.5 + 12.0, 0.0),
+                vec2(-size.x * 0.5 - 12.0, 0.0),
+                vec2(0.0, -2.0 * step),
+                vec2(0.0, 2.0 * step),
+            ];
+            let area = candidates
+                .iter()
+                .map(|offset| Rect::from_center_size(center.to_pos2() + *offset, size))
+                .find(|area| !placed.iter().any(|other| other.intersects(*area)))
+                .unwrap_or_else(|| Rect::from_center_size(center.to_pos2() + candidates[0], size));
+            painter.rect_filled(area, 3.0, backing);
+            painter.galley(area.min + vec2(3.0, 1.0), galley, text);
+            placed.push(area);
         }
     }
 
@@ -1728,6 +1828,69 @@ fn energies_lowest(energies: Option<&[f64]>, frames: &[usize]) -> f64 {
         .map(|&f| energies[f])
         .filter(|e| e.is_finite())
         .fold(f64::INFINITY, f64::min)
+}
+
+/// For each atom, whether the middle of it is in sight rather than behind a nearer atom: only
+/// those get labels, so that the labels of atoms behind do not pile up on those in front.
+fn unhidden_atoms(
+    camera: &OrbitCamera,
+    positions: &[Vec3],
+    radii: &[f32],
+    rect: Rect,
+) -> Vec<bool> {
+    if radii.len() != positions.len() {
+        return vec![true; positions.len()];
+    }
+    let eye = camera.target + camera.rotation.inverse() * Vec3::new(0.0, 0.0, camera.distance);
+    let right = camera.rotation.inverse() * Vec3::X;
+    // Atoms by the cells of a screen grid that their discs reach, so that each atom is checked
+    // against its neighbours on screen only.
+    let discs: Vec<Option<(egui::Pos2, f32)>> = positions
+        .iter()
+        .zip(radii)
+        .map(|(&p, &r)| {
+            let center = screen_point_unclipped(camera, p, rect)?;
+            let edge = screen_point_unclipped(camera, p + right * r, rect)?;
+            Some((center, (edge - center).length()))
+        })
+        .collect();
+    let cell = discs.iter().flatten().map(|d| d.1).fold(8.0_f32, f32::max);
+    let key = |p: egui::Pos2| ((p.x / cell).floor() as i32, (p.y / cell).floor() as i32);
+    let mut grid: std::collections::HashMap<(i32, i32), Vec<usize>> = Default::default();
+    for (i, disc) in discs.iter().enumerate() {
+        if let Some((center, _)) = disc {
+            grid.entry(key(*center)).or_default().push(i);
+        }
+    }
+    (0..positions.len())
+        .map(|i| {
+            let Some((center, _)) = discs[i] else {
+                return true;
+            };
+            let to_i = positions[i] - eye;
+            let direction = to_i.normalize_or_zero();
+            // Where the ray through the middle of atom i meets its surface.
+            let front = to_i.length() - radii[i];
+            let (cx, cy) = key(center);
+            let covered = (-1..=1).any(|dx| {
+                (-1..=1).any(|dy| {
+                    grid.get(&(cx + dx, cy + dy)).is_some_and(|atoms| {
+                        atoms.iter().any(|&j| {
+                            if j == i {
+                                return false;
+                            }
+                            let to_j = positions[j] - eye;
+                            let along = to_j.dot(direction);
+                            let miss2 = to_j.length_squared() - along * along;
+                            let r2 = radii[j] * radii[j];
+                            miss2 < r2 && along - (r2 - miss2).sqrt() < front - 1e-3
+                        })
+                    })
+                })
+            });
+            !covered
+        })
+        .collect()
 }
 
 /// Where a point is on screen, or `None` behind the camera or outside the viewport.
@@ -1939,6 +2102,29 @@ mod tests {
 
         let zoomed = keys(egui::Key::Plus, egui::Modifiers::NONE);
         assert!(zoomed.distance < still.distance);
+    }
+
+    #[test]
+    fn atoms_behind_others_get_no_label() {
+        let mut camera = OrbitCamera::default();
+        camera.fit(Vec3::ZERO, 3.0, 1.0);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        // The camera looks down -z: the first atom is in front of the second, the third beside.
+        let positions = [
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::ZERO,
+            Vec3::new(2.0, 0.0, 0.0),
+        ];
+        let shown = unhidden_atoms(&camera, &positions, &[0.4, 0.4, 0.4], rect);
+        assert_eq!(shown, [true, false, true]);
+        // Small enough to miss the ray through the middle of the one behind.
+        let offset = [
+            Vec3::new(0.5, 0.0, 1.0),
+            Vec3::ZERO,
+            Vec3::new(2.0, 0.0, 0.0),
+        ];
+        let shown = unhidden_atoms(&camera, &offset, &[0.3, 0.3, 0.3], rect);
+        assert_eq!(shown, [true, true, true]);
     }
 
     #[test]

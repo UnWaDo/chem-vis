@@ -956,6 +956,11 @@ impl Viewer {
         }
     }
 
+    /// The radii of the atoms as last drawn, in angstroms.
+    pub fn atom_radii(&self) -> &[f32] {
+        &self.radii
+    }
+
     /// The atom a ray hits first, by the spheres as drawn.
     pub fn pick(&self, origin: Vec3, direction: Vec3) -> Option<usize> {
         let molecule = self.molecule.as_ref()?;
