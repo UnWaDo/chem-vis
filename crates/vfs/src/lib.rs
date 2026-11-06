@@ -1,8 +1,11 @@
-//! A common interface to where files live: a local folder now, archives and cloud storage later.
+//! A common interface to where files live: local folders, archives and WebDAV folders such as
+//! Nextcloud shares.
 
 mod archive;
+mod webdav;
 
 pub use archive::{ArchiveKind, TarSource, ZipSource, open_archive};
+pub use webdav::{Remote, WebDav};
 
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -24,6 +27,19 @@ pub trait Vfs: Send + Sync {
     /// Every file, in all folders.
     fn list(&self) -> io::Result<Vec<Entry>>;
     fn open(&self, path: &str) -> io::Result<Box<dyn ReadSeek>>;
+
+    /// At least the first `length` bytes of a file, to tell its format; remote sources fetch
+    /// only those.
+    fn open_head(&self, path: &str, length: u64) -> io::Result<Box<dyn ReadSeek>> {
+        let _ = length;
+        self.open(path)
+    }
+
+    /// Gets ready to open the heads of `paths` soon, as a remote source does by fetching them
+    /// all at once.
+    fn prefetch_heads(&self, paths: &[&str], length: u64) {
+        let _ = (paths, length);
+    }
 
     /// The files directly in `folder` ("" for the root), without going into subfolders.
     fn list_folder(&self, folder: &str) -> io::Result<Vec<Entry>> {

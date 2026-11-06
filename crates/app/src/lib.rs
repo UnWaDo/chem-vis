@@ -1,5 +1,6 @@
 //! Application state. Ties the parsers to the renderer and does not know which UI calls it.
 
+pub mod remote;
 pub mod settings;
 
 use std::collections::BTreeMap;
@@ -9,10 +10,13 @@ use std::path::{Path, PathBuf};
 use glam::Vec3;
 use molviz_core::{
     CalcResult, Cell, ChargeSet, Element, Excitations, FrameClock, FrameSet, FrameSetKind, Section,
-    Series, SeriesAxis, Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, detect_bonds,
+    Series, SeriesAxis, Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, bond_orders,
+    detect_bonds,
 };
 use molviz_io::project::{self, Dataset};
-use molviz_render::{OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData};
+use molviz_render::{
+    BondOrder, OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData,
+};
 use molviz_vfs::{ArchiveKind, LocalDir, ReadSeek, Vfs};
 use settings::{ProjectSettings, Settings, Storage, remember, type_map_table};
 
@@ -35,6 +39,8 @@ const TYPE_COLORS: [[u8; 3]; 10] = [
     [120, 70, 190],
     [90, 200, 120],
 ];
+/// Atoms in a selection: four make a dihedral.
+const MAX_SELECTION: usize = 4;
 /// Of the arrow of the atom that moves most, in angstroms.
 const ARROW_LENGTH: f32 = 1.4;
 pub const DEFAULT_AMPLITUDE: f32 = 0.35;
@@ -47,7 +53,8 @@ pub enum AtomStyle {
     BallAndStick,
     Spacefill,
     Sticks,
-    /// After GaussView: smaller balls, thick bonds, its colours; on white.
+    /// After GaussView: its colours and proportions, bonds in one light colour with double,
+    /// triple and aromatic bonds drawn as such; on white rather than its blue.
     GaussView,
 }
 
@@ -79,8 +86,27 @@ impl AtomStyle {
 
     fn bond_radius(self) -> f32 {
         match self {
-            Self::GaussView => 0.15,
+            Self::GaussView => 0.1,
             _ => BOND_RADIUS,
+        }
+    }
+
+    /// One colour for every bond, sRGB; `None` colours each half as its atom.
+    fn bond_color(self) -> Option<[u8; 4]> {
+        (self == Self::GaussView).then_some(GAUSSVIEW_BOND)
+    }
+
+    /// Whether double, triple and aromatic bonds look different from single ones.
+    fn shows_bond_orders(self) -> bool {
+        self == Self::GaussView
+    }
+
+    fn atom_radius(self, element: Element) -> f32 {
+        match self {
+            Self::BallAndStick => 0.1 + 0.3 * element.covalent_radius(),
+            Self::Spacefill => element.vdw_radius(),
+            Self::Sticks => BOND_RADIUS,
+            Self::GaussView => 0.16 + 0.22 * element.covalent_radius(),
         }
     }
 }
@@ -203,10 +229,9 @@ pub struct Viewer {
     /// The outline of the periodic cell, where there is one.
     pub show_cell: bool,
     coloring: Coloring,
-    /// How many atoms a measurement takes: 2 for a distance, 3 an angle, 4 a dihedral.
-    measuring: Option<usize>,
-    /// The atoms picked for the measurement being made.
-    picked: Vec<usize>,
+    /// The atoms clicked, up to four: their position, distance, angle or dihedral is shown.
+    selection: Vec<usize>,
+    /// Selections kept, which stay on screen and follow the frames.
     measurements: Vec<Vec<usize>>,
     /// Of the atoms as last drawn, for picking.
     radii: Vec<f32>,
@@ -240,8 +265,7 @@ impl Viewer {
             labels: Labels::None,
             show_cell: true,
             coloring: Coloring::Element,
-            measuring: None,
-            picked: Vec::new(),
+            selection: Vec::new(),
             measurements: Vec::new(),
             radii: Vec::new(),
             auto_rebond: false,
@@ -288,6 +312,20 @@ impl Viewer {
     /// Most recent first, as paths or URIs.
     pub fn recent_files(&self) -> &[String] {
         &self.settings.recent_files
+    }
+
+    /// A choice of the interface kept between runs, such as a unit.
+    pub fn preference(&self, key: &str) -> Option<&str> {
+        self.settings.preferences.get(key).map(String::as_str)
+    }
+
+    pub fn set_preference(&mut self, key: &str, value: &str) {
+        if self.preference(key) != Some(value) {
+            self.settings
+                .preferences
+                .insert(key.to_owned(), value.to_owned());
+            self.save_settings();
+        }
     }
 
     pub fn recent_projects(&self) -> &[String] {
@@ -511,7 +549,7 @@ impl Viewer {
                 // The sets of charges of another file are others.
                 self.coloring = Coloring::Element;
                 self.measurements.clear();
-                self.picked.clear();
+                self.selection.clear();
                 self.molecule = Some(molecule);
                 self.error = None;
                 self.stale = Stale::Scene;
@@ -940,37 +978,58 @@ impl Viewer {
             .map(|(i, _)| i)
     }
 
-    /// Picking atoms makes measurements of `atoms` atoms each; `None` stops it.
-    pub fn set_measuring(&mut self, atoms: Option<usize>) {
-        self.measuring = atoms.filter(|n| (2..=4).contains(n));
-        self.picked.clear();
-    }
-
-    pub fn measuring(&self) -> Option<usize> {
-        self.measuring
-    }
-
-    /// Adds an atom to the measurement being made, which is kept once it has its atoms. Picking
-    /// the last atom again takes it back.
-    pub fn pick_atom(&mut self, atom: usize) {
-        let Some(needed) = self.measuring else {
-            return;
-        };
-        if self.picked.last() == Some(&atom) {
-            self.picked.pop();
+    /// Adds a clicked atom to the selection. Clicking a selected atom takes it out; a fifth
+    /// atom starts a new selection.
+    pub fn select_atom(&mut self, atom: usize) {
+        if atom >= self.num_atoms() {
             return;
         }
-        if self.picked.contains(&atom) {
+        if let Some(at) = self.selection.iter().position(|&a| a == atom) {
+            self.selection.remove(at);
             return;
         }
-        self.picked.push(atom);
-        if self.picked.len() == needed {
-            self.measurements.push(std::mem::take(&mut self.picked));
+        if self.selection.len() == MAX_SELECTION {
+            self.selection.clear();
+        }
+        self.selection.push(atom);
+    }
+
+    pub fn selection(&self) -> &[usize] {
+        &self.selection
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    /// Keeps the distance, angle or dihedral of the selection on screen, and clears it.
+    pub fn keep_selection(&mut self) {
+        if (2..=MAX_SELECTION).contains(&self.selection.len()) {
+            self.measurements.push(std::mem::take(&mut self.selection));
         }
     }
 
-    pub fn picked(&self) -> &[usize] {
-        &self.picked
+    /// What the selection measures: "C3 1.234 -0.500 2.000 Å" for one atom, as
+    /// [`Self::measurement_label`] for more.
+    pub fn selection_label(&self) -> Option<String> {
+        match *self.selection.as_slice() {
+            [atom] => {
+                let molecule = self.molecule.as_ref()?;
+                let [x, y, z] = *molecule.positions.get(atom)?;
+                Some(format!(
+                    "{}  x {x:.4}  y {y:.4}  z {z:.4} Å",
+                    self.atom_name(atom)
+                ))
+            }
+            [] => None,
+            ref atoms => self.measurement_label(atoms),
+        }
+    }
+
+    /// "C3": the element and the number of the atom, from one.
+    pub fn atom_name(&self, atom: usize) -> String {
+        let symbol = self.elements().get(atom).map_or("X", |e| e.symbol());
+        format!("{symbol}{}", atom + 1)
     }
 
     pub fn measurements(&self) -> &[Vec<usize>] {
@@ -985,7 +1044,7 @@ impl Viewer {
 
     pub fn clear_measurements(&mut self) {
         self.measurements.clear();
-        self.picked.clear();
+        self.selection.clear();
     }
 
     /// A distance in angstroms, an angle or a dihedral in degrees, for the geometry shown.
@@ -1008,17 +1067,8 @@ impl Viewer {
 
     /// The text of a measurement, as "O1–H2 0.958 Å".
     pub fn measurement_label(&self, atoms: &[usize]) -> Option<String> {
-        let value = self.measure(atoms)?;
-        let elements = self.elements();
-        let names: Vec<String> = atoms
-            .iter()
-            .map(|&i| format!("{}{}", elements.get(i).map_or("X", |e| e.symbol()), i + 1))
-            .collect();
-        let value = if atoms.len() == 2 {
-            format!("{value:.3} Å")
-        } else {
-            format!("{value:.1}°")
-        };
+        let value = self.measurement_value(atoms)?;
+        let names: Vec<String> = atoms.iter().map(|&i| self.atom_name(i)).collect();
         Some(format!("{} {value}", names.join("–")))
     }
 
@@ -1046,6 +1096,19 @@ impl Viewer {
                     Coloring::Element => None,
                 };
                 let (radii, colors, bonds) = style_atoms(self.style, &molecule.topology, charges);
+                let orders: Vec<BondOrder> = if self.style.shows_bond_orders() {
+                    bond_orders(&molecule.topology.elements, &molecule.positions, bonds)
+                        .into_iter()
+                        .map(|order| match order {
+                            molviz_core::BondOrder::Single => BondOrder::Single,
+                            molviz_core::BondOrder::Double => BondOrder::Double,
+                            molviz_core::BondOrder::Triple => BondOrder::Triple,
+                            molviz_core::BondOrder::Aromatic => BondOrder::Aromatic,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 renderer.set_scene(
                     device,
                     SceneData {
@@ -1054,6 +1117,8 @@ impl Viewer {
                         colors: &colors,
                         bonds,
                         bond_radius: self.style.bond_radius(),
+                        bond_color: self.style.bond_color(),
+                        bond_orders: &orders,
                     },
                 );
                 self.radii = radii;
@@ -1132,13 +1197,7 @@ fn frames_section_of(sections: &[Section], frame: usize) -> Option<usize> {
 
 /// The radius of an atom with a type but no element, as that of carbon.
 fn untyped_radius(style: AtomStyle) -> f32 {
-    let carbon = Element(6);
-    match style {
-        AtomStyle::BallAndStick => 0.1 + 0.3 * carbon.covalent_radius(),
-        AtomStyle::Spacefill => carbon.vdw_radius(),
-        AtomStyle::Sticks => BOND_RADIUS,
-        AtomStyle::GaussView => 0.2 + 0.25 * carbon.covalent_radius(),
-    }
+    style.atom_radius(Element(6))
 }
 
 /// Radii, colours and bonds to draw; with charges, colours show them instead of elements.
@@ -1152,12 +1211,7 @@ fn style_atoms<'a>(
     let typed = topology.types.len() == elements.len() && !topology.types.is_empty();
     let radii = elements
         .iter()
-        .map(|element| match style {
-            AtomStyle::BallAndStick => 0.1 + 0.3 * element.covalent_radius(),
-            AtomStyle::Spacefill => element.vdw_radius(),
-            AtomStyle::Sticks => BOND_RADIUS,
-            AtomStyle::GaussView => 0.2 + 0.25 * element.covalent_radius(),
-        })
+        .map(|&element| style.atom_radius(element))
         // Dummies and extra points are no atoms: keep them small. An atom with a type but no
         // element yet is a real one, drawn as carbon is.
         .enumerate()
@@ -1216,14 +1270,19 @@ fn charge_sets(mut sets: Vec<ChargeSet>, topology: &[f32]) -> Vec<ChargeSet> {
     sets
 }
 
-/// GaussView's colours where they differ from the usual ones: darker carbon, and hydrogen that
-/// shows on white.
+/// Bonds in the GaussView style: light and the same for all, as there.
+const GAUSSVIEW_BOND: [u8; 4] = [205, 205, 210, 255];
+
+/// GaussView's colours where they differ from the usual ones: middle grey carbon, white
+/// hydrogen that its shading sets off from a white background, pure red and blue.
 fn gaussview_color(element: Element) -> [u8; 3] {
     match element.0 {
-        1 => [222, 222, 222],
-        6 => [105, 105, 105],
-        7 => [40, 60, 245],
-        8 => [235, 20, 20],
+        1 => [238, 238, 238],
+        6 => [140, 140, 140],
+        7 => [30, 40, 255],
+        8 => [255, 10, 10],
+        9 | 17 => [40, 220, 40],
+        16 => [255, 230, 30],
         _ => element.color(),
     }
 }
@@ -1521,19 +1580,46 @@ mod tests {
         assert!((viewer.measure(&[0, 1]).unwrap() - 0.96).abs() < 1e-5);
         let angle = viewer.measure(&[1, 0, 2]).unwrap();
         assert!((angle - 104.47).abs() < 0.1, "{angle}");
-        viewer.set_measuring(Some(2));
-        viewer.pick_atom(0);
-        viewer.pick_atom(0);
-        assert!(
-            viewer.picked().is_empty(),
-            "picking the last atom again takes it back"
+        viewer.select_atom(0);
+        assert_eq!(
+            viewer.selection_label().unwrap(),
+            "O1  x 0.0000  y 0.0000  z 0.0000 Å"
         );
-        viewer.pick_atom(0);
-        viewer.pick_atom(2);
-        assert_eq!(viewer.measurements(), [vec![0, 2]]);
-        assert_eq!(viewer.measurement_label(&[0, 2]).unwrap(), "O1–H3 0.960 Å");
+        viewer.select_atom(0);
+        assert!(viewer.selection().is_empty(), "a second click deselects");
+        viewer.select_atom(0);
+        viewer.select_atom(2);
+        assert_eq!(viewer.selection_label().unwrap(), "O1–H3 0.960 Å");
+        viewer.select_atom(1);
+        assert_eq!(viewer.selection_label().unwrap(), "O1–H3–H2 37.8°");
+        viewer.keep_selection();
+        assert!(viewer.selection().is_empty());
+        viewer.select_atom(0);
+        viewer.select_atom(2);
+        viewer.keep_selection();
+        assert_eq!(viewer.measurements()[1], [0, 2]);
         viewer.remove_measurement(0);
-        assert!(viewer.measurements().is_empty());
+        assert_eq!(viewer.measurements(), [vec![0, 2]]);
+    }
+
+    #[test]
+    fn a_fifth_atom_starts_a_new_selection() {
+        let mut viewer = viewer(
+            "5
+
+C 0 0 0
+C 1.5 0 0
+C 2 1.4 0
+C 3.5 1.4 0
+C 4 2.8 0
+",
+        );
+        for atom in 0..5 {
+            viewer.select_atom(atom);
+        }
+        assert_eq!(viewer.selection(), [4]);
+        viewer.select_atom(9);
+        assert_eq!(viewer.selection(), [4], "no such atom");
     }
 
     #[test]

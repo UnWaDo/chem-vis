@@ -151,6 +151,7 @@ fn sphere_is_round_and_where_it_should_be() {
             colors: &[[255, 0, 0, 255]],
             bonds: &[],
             bond_radius: 0.1,
+            ..Default::default()
         },
     );
     let pixels = render(&gpu, &mut renderer, &camera(3.0));
@@ -197,6 +198,7 @@ fn nearer_sphere_hides_farther_one_by_depth_not_by_draw_order() {
                 colors: &[red, green],
                 bonds: &[],
                 bond_radius: 0.1,
+                ..Default::default()
             },
         );
         render(&gpu, &mut renderer, &camera(3.0))
@@ -223,6 +225,7 @@ fn bond_has_two_colours_and_is_visible_end_on() {
             colors: &[red, blue],
             bonds: &[[0, 1]],
             bond_radius: 0.3,
+            ..Default::default()
         },
     );
     let mut camera = camera(2.5);
@@ -255,6 +258,7 @@ fn changing_positions_moves_atoms_and_bonds() {
             colors: &colors,
             bonds: &bonds,
             bond_radius: 0.12,
+            ..Default::default()
         },
     );
     let camera = camera(3.0);
@@ -283,6 +287,7 @@ fn vibration_moves_atoms_on_the_gpu_and_arrows_show_the_mode() {
             colors: &[[255, 0, 0, 255], [0, 0, 255, 255]],
             bonds: &[[0, 1]],
             bond_radius: 0.1,
+            ..Default::default()
         },
     );
     // The red atom moves up, the blue one stays.
@@ -352,6 +357,7 @@ fn bonds_longer_than_the_limit_are_hidden() {
             colors: &[[255, 0, 0, 255], [0, 0, 255, 255]],
             bonds: &[[0, 1]],
             bond_radius: 0.3,
+            ..Default::default()
         },
     );
     let camera = camera(2.5);

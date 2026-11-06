@@ -75,6 +75,16 @@ impl Format {
 /// The formats of the files of `vfs`, from `cache` where size and date match, refreshing it.
 pub fn scan(vfs: &dyn Vfs, cache: &mut IndexCache) -> std::io::Result<Vec<(Entry, Format)>> {
     let entries = vfs.list()?;
+    let unknown: Vec<&str> = entries
+        .iter()
+        .filter(|entry| {
+            cache.get(&entry.path).is_none_or(|known| {
+                known.size != entry.size || known.modified != seconds(entry.modified)
+            })
+        })
+        .map(|entry| entry.path.as_str())
+        .collect();
+    vfs.prefetch_heads(&unknown, crate::HEAD_SIZE);
     let mut found = Vec::new();
     let mut fresh = IndexCache::new();
     for entry in entries {
@@ -82,7 +92,7 @@ pub fn scan(vfs: &dyn Vfs, cache: &mut IndexCache) -> std::io::Result<Vec<(Entry
         let format = match cache.get(&entry.path) {
             Some(known) if known.size == entry.size && known.modified == modified => known.format,
             _ => vfs
-                .open(&entry.path)
+                .open_head(&entry.path, crate::HEAD_SIZE)
                 .ok()
                 .and_then(|mut file| detect_file_format(file.as_mut()).ok().flatten()),
         };

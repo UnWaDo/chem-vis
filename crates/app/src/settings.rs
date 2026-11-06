@@ -28,6 +28,8 @@ pub struct Settings {
     pub recent_projects: Vec<String>,
     /// Named type maps, as type number → element symbol.
     pub type_presets: BTreeMap<String, BTreeMap<String, String>>,
+    /// Choices of the interface, such as units, by name.
+    pub preferences: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -222,7 +224,7 @@ impl Storage {
 }
 
 /// FNV-1a, 64 bits, in hex: a file name for a project from its path or URI.
-fn hash(key: &str) -> String {
+pub fn hash(key: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in key.bytes() {
         hash ^= u64::from(byte);

@@ -1,10 +1,12 @@
 //! Platform-independent data model. This crate depends on nothing.
 
+mod bond_order;
 mod bonds;
 mod element;
 mod model;
 mod typemap;
 
+pub use bond_order::{BondOrder, bond_orders};
 pub use bonds::detect_bonds;
 pub use element::Element;
 pub use model::{

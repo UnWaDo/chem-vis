@@ -21,7 +21,8 @@ use molviz_vfs::ReadSeek;
 pub use dataset::open_with_neighbors;
 
 /// How many leading bytes format detection looks at.
-const HEAD_SIZE: u64 = 8192;
+/// How much of a file tells its format.
+pub const HEAD_SIZE: u64 = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {

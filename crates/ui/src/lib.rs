@@ -2,6 +2,8 @@
 //! core.
 
 mod inbox;
+mod plots;
+mod units;
 mod widgets;
 
 use std::path::PathBuf;
@@ -12,11 +14,12 @@ use eframe::egui::{
 use eframe::egui_wgpu::{self, WgpuConfiguration, WgpuSetup};
 use glam::Vec3;
 use molviz_app::{AtomStyle, Coloring, Labels, Viewer};
-use molviz_core::{Element, KCAL_PER_HARTREE, Section};
+use molviz_core::{Element, FrameSetKind, Section, SeriesAxis};
 use molviz_render::{OrbitCamera, SceneRenderer};
 
 pub use inbox::{Inbox, Incoming};
-use widgets::{centered, energy_plot, ir_spectrum, mode_label, play_button, section_labels};
+use units::{EnergyUnit, IrAxis, UvAxis};
+use widgets::{centered, energy_plot, mode_label, play_button, section_labels};
 
 /// Radians per point of drag.
 const ROTATE_SPEED: f32 = 0.01;
@@ -30,8 +33,9 @@ const KEY_PAN_SPEED: f32 = 0.6;
 const KEY_ZOOM_SPEED: f32 = 1.2;
 const BACKGROUND_DARK: [u8; 3] = [24, 26, 32];
 const BACKGROUND_LIGHT: [u8; 3] = [244, 244, 246];
-const PLAYBACK_RATES: [f64; 5] = [2.0, 5.0, 10.0, 20.0, 30.0];
 const DEFAULT_RATE: f64 = 10.0;
+/// Frames per second the player can be set to.
+const RATES: std::ops::RangeInclusive<f64> = 0.1..=120.0;
 /// From this width, in points, sections and modes go to a side panel.
 const WIDE_LAYOUT: f32 = 900.0;
 /// More labels than this would hide the molecule and slow drawing down.
@@ -132,6 +136,27 @@ pub struct MolvizApp {
     panel_tab: PanelTab,
     /// The name typed for a new preset of atom types.
     preset_name: String,
+    /// The plot of the frames in view, with a table, in a window of its own.
+    plot_window: bool,
+    energy_unit: EnergyUnit,
+    ir_axis: IrAxis,
+    uv_axis: UvAxis,
+    /// The excited state picked in the UV-Vis spectrum or its table.
+    uv_state: Option<usize>,
+    /// Where settings and the cache of remote projects are kept.
+    data_dir: Option<PathBuf>,
+    /// What is being done in the background, such as connecting to a server.
+    busy: Option<String>,
+    /// The form for a link to a Nextcloud share or a WebDAV folder, while shown.
+    link_form: Option<LinkForm>,
+}
+
+/// What the user types to open a remote folder.
+#[derive(Default)]
+struct LinkForm {
+    link: String,
+    user: String,
+    password: String,
 }
 
 /// What the side panel or the drawer shows.
@@ -169,6 +194,20 @@ impl MolvizApp {
                 spacing.icon_width_inner = 14.0;
             });
         }
+        let preference = |key| viewer.preference(key).map(str::to_owned);
+        let energy_unit = preference("energy_unit")
+            .and_then(|u| EnergyUnit::from_label(&u))
+            .unwrap_or_default();
+        let ir_axis = preference("ir_axis")
+            .and_then(|u| IrAxis::from_unit(&u))
+            .unwrap_or_default();
+        let uv_axis = preference("uv_axis")
+            .and_then(|u| UvAxis::from_unit(&u))
+            .unwrap_or_default();
+        let rate = preference("frames_per_second")
+            .and_then(|r| r.parse::<f64>().ok())
+            .filter(|r| RATES.contains(r))
+            .unwrap_or(DEFAULT_RATE);
         let mut app = Self {
             viewer,
             renderer: SceneRenderer::new(&render_state.adapter, &render_state.device),
@@ -181,7 +220,7 @@ impl MolvizApp {
             touch: startup.touch,
             player: Player {
                 playing: false,
-                rate: DEFAULT_RATE,
+                rate,
                 next_step: 0.0,
             },
             side_panel: true,
@@ -194,6 +233,14 @@ impl MolvizApp {
             series_choice: 0,
             panel_tab: PanelTab::Sections,
             preset_name: String::new(),
+            plot_window: false,
+            energy_unit,
+            ir_axis,
+            uv_axis,
+            uv_state: None,
+            data_dir: startup.data_dir,
+            busy: None,
+            link_form: None,
         };
         app.after_open();
         Ok(app)
@@ -207,10 +254,14 @@ impl MolvizApp {
                     self.after_open();
                 }
                 Incoming::Project { name, key, vfs } => {
+                    self.busy = None;
                     self.viewer.open_project(&name, &key, vfs, None);
                     self.after_open();
                 }
-                Incoming::Failed(message) => self.viewer.error = Some(message),
+                Incoming::Failed(message) => {
+                    self.busy = None;
+                    self.viewer.error = Some(message);
+                }
             }
         }
     }
@@ -219,6 +270,7 @@ impl MolvizApp {
     fn after_open(&mut self) {
         self.player.playing = false;
         self.series_choice = 0;
+        self.uv_state = None;
         self.panel_tab = if self.viewer.project().is_some() && self.viewer.name().is_none() {
             PanelTab::Files
         } else {
@@ -251,8 +303,100 @@ impl MolvizApp {
             ui.close();
             pick();
         }
+        if ui
+            .button("Link…")
+            .on_hover_text("A Nextcloud public link or a WebDAV folder")
+            .clicked()
+        {
+            ui.close();
+            self.link_form = Some(LinkForm::default());
+        }
         ui.separator();
         self.recent_menu(ui);
+    }
+
+    /// Connects to a remote folder in the background; the project arrives in the inbox.
+    fn open_remote(&mut self, link: String, user: String, password: String) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.busy = Some(format!(
+            "Connecting to {}…",
+            molviz_app::remote::name_of(&link)
+        ));
+        self.viewer.error = None;
+        let inbox = self.inbox.clone();
+        let data_dir = self.data_dir.clone();
+        std::thread::spawn(move || {
+            let item =
+                match molviz_app::remote::connect(&link, &user, &password, data_dir.as_deref()) {
+                    Ok(connected) => Incoming::Project {
+                        name: connected.name,
+                        key: connected.key,
+                        vfs: connected.vfs,
+                    },
+                    Err(message) => Incoming::Failed(message),
+                };
+            inbox.push(item);
+        });
+    }
+
+    /// The form for a link: a public link needs only a password if the share has one; another
+    /// WebDAV folder may need a user name too.
+    fn link_window(&mut self, ui: &egui::Ui) {
+        let Some(form) = &mut self.link_form else {
+            return;
+        };
+        let context = ui.ctx().clone();
+        let content = context.content_rect();
+        let mut open = true;
+        let mut submit = false;
+        let share = molviz_vfs::Remote::from_share_link(&form.link, "").is_some();
+        egui::Window::new("Open a link")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(Align2::CENTER_TOP)
+            .default_pos(content.center_top() + vec2(0.0, 60.0))
+            .constrain_to(content)
+            .show(&context, |ui| {
+                let width = (content.width() - 60.0).clamp(200.0, 460.0);
+                ui.label("Nextcloud public link, or the URL of a WebDAV folder");
+                let link = ui.add(
+                    egui::TextEdit::singleline(&mut form.link)
+                        .hint_text("https://cloud.example.org/s/…")
+                        .desired_width(width),
+                );
+                if !share && !form.link.trim().is_empty() {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.user)
+                            .hint_text("User name")
+                            .desired_width(width),
+                    );
+                }
+                let password = ui.add(
+                    egui::TextEdit::singleline(&mut form.password)
+                        .password(true)
+                        .hint_text(if share {
+                            "Password of the share, if it has one"
+                        } else {
+                            "Password or app password"
+                        })
+                        .desired_width(width),
+                );
+                let entered = (link.lost_focus() || password.lost_focus())
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.weak("Files are cached on this device and open offline later.");
+                let ready = form.link.trim().starts_with("http");
+                let clicked = ui.add_enabled(ready, egui::Button::new("Open")).clicked();
+                submit = ready && (clicked || entered);
+            });
+        if submit {
+            let form = self.link_form.take().unwrap_or_default();
+            self.open_remote(form.link, form.user, form.password);
+        } else if !open {
+            self.link_form = None;
+        }
     }
 
     /// Recent projects first, then files. A path opens directly; a URI needs the platform.
@@ -288,7 +432,9 @@ impl MolvizApp {
             }
         }
         if let Some(entry) = chosen {
-            if entry.contains("://") {
+            if molviz_app::remote::is_remote(&entry) {
+                self.open_remote(entry, String::new(), String::new());
+            } else if entry.contains("://") {
                 if let Some(reopen) = self.reopen.as_mut() {
                     reopen(&entry);
                 }
@@ -322,6 +468,12 @@ impl MolvizApp {
         ui.vertical_centered(|ui| {
             if let (true, Some(summary)) = (self.touch, &summary) {
                 ui.label(summary);
+            }
+            if let Some(busy) = &self.busy {
+                centered(ui, "busy", |ui| {
+                    ui.spinner();
+                    ui.label(busy);
+                });
             }
             if let Some(error) = &self.viewer.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -441,19 +593,7 @@ impl MolvizApp {
             ui.close();
         }
         ui.separator();
-        ui.weak("Measure: click atoms");
-        ui.horizontal(|ui| {
-            let mut measuring = self.viewer.measuring();
-            for (atoms, label) in [(2, "Distance"), (3, "Angle"), (4, "Dihedral")] {
-                let on = measuring == Some(atoms);
-                if ui.selectable_label(on, label).clicked() {
-                    measuring = if on { None } else { Some(atoms) };
-                }
-            }
-            if measuring != self.viewer.measuring() {
-                self.viewer.set_measuring(measuring);
-            }
-        });
+        ui.weak("Click atoms to measure; Keep leaves the value on screen");
         let labels: Vec<String> = self
             .viewer
             .measurements()
@@ -485,7 +625,7 @@ impl MolvizApp {
         }
     }
 
-    /// The UV-Vis spectrum of the excited states, in a window of its own.
+    /// The UV-Vis spectrum of the excited states and a table of them, in a window of its own.
     fn uv_window(&mut self, ui: &egui::Ui) {
         if !self.uv_spectrum {
             return;
@@ -496,67 +636,259 @@ impl MolvizApp {
         };
         let context = ui.ctx().clone();
         let content = context.content_rect();
-        let width = (content.width() - 24.0).min(620.0);
         let mut open = true;
-        let sigma = &mut self.uv_width;
-        egui::Window::new("UV-Vis spectrum")
+        let old_axis = self.uv_axis;
+        let (sigma, axis, state) = (&mut self.uv_width, &mut self.uv_axis, &mut self.uv_state);
+        window("UV-Vis spectrum", content, vec2(24.0, 80.0))
             .open(&mut open)
-            .default_size([width, 300.0])
-            .default_pos(content.left_top() + vec2(24.0, 80.0))
-            .resizable(true)
-            .constrain_to(content)
             .show(&context, |ui| {
-                ui.add(
-                    egui::Slider::new(sigma, 0.02..=1.0)
-                        .logarithmic(true)
-                        .text("band width (σ), eV")
-                        .fixed_decimals(2),
+                ui.horizontal_wrapped(|ui| {
+                    choice(ui, "uv axis", axis, &UvAxis::ALL, |a| a.unit());
+                    ui.add(
+                        egui::Slider::new(sigma, 0.02..=1.0)
+                            .logarithmic(true)
+                            .text("band width (σ), eV")
+                            .fixed_decimals(2),
+                    );
+                });
+                let axis = *axis;
+                let current = *state;
+                let picked = plots::plot_and_table(
+                    ui,
+                    |ui, size| plots::uv_spectrum(ui, &states, *sigma, axis, current, size),
+                    |ui| {
+                        let headers = ["State", "eV", "nm", "cm-1", "f"];
+                        let cell = |row: usize, col: usize| {
+                            let ev = states[row].energy_ev;
+                            match col {
+                                0 => (row + 1).to_string(),
+                                1 => format!("{ev:.3}"),
+                                2 => format!("{:.1}", UvAxis::Wavelength.of_ev(ev)),
+                                3 => format!("{:.0}", UvAxis::Wavenumber.of_ev(ev)),
+                                _ => format!("{:.4}", states[row].oscillator_strength),
+                            }
+                        };
+                        plots::table(ui, "uv table", &headers, states.len(), cell, current)
+                    },
                 );
-                let size = ui.available_size().max(vec2(240.0, 160.0));
-                widgets::uv_spectrum(ui, &states, *sigma, size);
+                if let Some(row) = picked.0.or(picked.1) {
+                    *state = Some(row);
+                }
             });
         self.uv_spectrum = open;
+        if self.uv_axis != old_axis {
+            self.viewer.set_preference("uv_axis", self.uv_axis.unit());
+        }
     }
 
-    /// The IR spectrum in a window of its own; a click on a line animates that mode.
+    /// The IR spectrum and a table of the modes in a window of its own; a click on a line or a
+    /// row animates that mode.
     fn spectrum_window(&mut self, ui: &egui::Ui) {
         if !self.spectrum {
             return;
         }
         let context = ui.ctx().clone();
         let content = context.content_rect();
-        let width = (content.width() - 24.0).min(620.0);
         let mut open = true;
         let mut picked = None;
-        egui::Window::new("IR spectrum")
+        let old_axis = self.ir_axis;
+        let current = self.viewer.mode();
+        let modes = self.viewer.vibrations().map(|v| v.modes.clone());
+        let (axis, band_width) = (&mut self.ir_axis, &mut self.ir_width);
+        window("IR spectrum", content, vec2(12.0, 60.0))
             .open(&mut open)
-            .default_size([width, 300.0])
-            .default_pos(content.left_top() + vec2(12.0, 60.0))
-            .resizable(true)
-            .constrain_to(content)
-            .show(&context, |ui| match self.viewer.vibrations() {
-                Some(vibrations) => {
-                    ui.add(
-                        egui::Slider::new(&mut self.ir_width, 2.0..=100.0)
-                            .text("band width, cm-1")
-                            .fixed_decimals(0),
-                    );
-                    let size = ui.available_size().max(vec2(240.0, 160.0));
-                    picked = ir_spectrum(
+            .show(&context, |ui| match &modes {
+                Some(modes) => {
+                    ui.horizontal_wrapped(|ui| {
+                        choice(ui, "ir axis", axis, &IrAxis::ALL, |a| a.unit());
+                        ui.add(
+                            egui::Slider::new(band_width, 2.0..=100.0)
+                                .text("band width, cm-1")
+                                .fixed_decimals(0),
+                        );
+                    });
+                    let axis = *axis;
+                    let band_width = *band_width;
+                    let chosen = plots::plot_and_table(
                         ui,
-                        &vibrations.modes,
-                        self.viewer.mode(),
-                        self.ir_width,
-                        size,
+                        |ui, size| plots::ir_spectrum(ui, modes, current, band_width, axis, size),
+                        |ui| {
+                            let headers = ["Mode", axis.unit(), "km/mol"];
+                            let decimals = axis.decimals();
+                            let cell = |row: usize, col: usize| {
+                                let mode = &modes[row];
+                                match col {
+                                    0 => (row + 1).to_string(),
+                                    // An imaginary mode has no wavelength.
+                                    1 if mode.frequency < 0.0 && axis == IrAxis::Wavelength => {
+                                        format!("{:.1} cm-1", mode.frequency)
+                                    }
+                                    1 => format!("{:.decimals$}", axis.convert(mode.frequency)),
+                                    _ => mode
+                                        .ir_intensity
+                                        .map_or("—".to_owned(), |i| format!("{i:.2}")),
+                                }
+                            };
+                            plots::table(ui, "ir table", &headers, modes.len(), cell, current)
+                        },
                     );
+                    picked = chosen.0.or(chosen.1);
                 }
                 None => {
                     ui.label("Choose a set of frequencies among the sections.");
                 }
             });
         self.spectrum = open;
+        if self.ir_axis != old_axis {
+            self.viewer.set_preference("ir_axis", self.ir_axis.unit());
+        }
         if let Some(mode) = picked {
             self.viewer.set_mode(Some(mode));
+        }
+    }
+
+    /// The plot of the frames in view, larger and with a table of the values, in a window of its
+    /// own: energies of an optimization or a scan, or what a simulation logged.
+    fn plot_window(&mut self, ui: &egui::Ui) {
+        if !self.plot_window {
+            return;
+        }
+        let Some(set) = self.viewer.frames_in_view() else {
+            self.plot_window = false;
+            return;
+        };
+        let (frames, kind) = (set.frames.clone(), set.kind);
+        let context = ui.ctx().clone();
+        let content = context.content_rect();
+        let mut open = true;
+        let mut chosen = None;
+        let old_unit = self.energy_unit;
+        let position = frames.iter().position(|&f| f == self.viewer.frame());
+        let energies: Option<Vec<f64>> = self
+            .viewer
+            .energies()
+            .map(|all| frames.iter().map(|&f| all[f]).collect::<Vec<f64>>())
+            .filter(|e| e.iter().any(|v| v.is_finite()));
+        let title = self
+            .viewer
+            .section()
+            .and_then(|index| section_labels(self.viewer.sections()).get(index).cloned())
+            .unwrap_or_else(|| "Frames".to_owned());
+        let series = self.viewer.series().to_vec();
+        let series_choice = &mut self.series_choice;
+        let unit = &mut self.energy_unit;
+        let viewer = &self.viewer;
+        window(&title, content, vec2(36.0, 100.0))
+            .id(egui::Id::unique("plot window"))
+            .open(&mut open)
+            .show(&context, |ui| {
+                if let Some(energies) = &energies {
+                    ui.horizontal(|ui| {
+                        ui.label("ΔE in");
+                        choice(ui, "energy unit", unit, &EnergyUnit::ALL, |u| u.label());
+                    });
+                    let unit = *unit;
+                    let lowest = energies
+                        .iter()
+                        .copied()
+                        .filter(|e| e.is_finite())
+                        .fold(f64::INFINITY, f64::min);
+                    let relative: Vec<(f64, f64)> = energies
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| ((i + 1) as f64, (e - lowest) * unit.per_hartree()))
+                        .collect();
+                    let x_title = match kind {
+                        FrameSetKind::Scan => "point",
+                        FrameSetKind::Optimization => "step",
+                        _ => "frame",
+                    };
+                    let y_title = format!("ΔE, {}", unit.label());
+                    let picked = plots::plot_and_table(
+                        ui,
+                        |ui, size| {
+                            plots::line_plot(ui, &relative, position, size, x_title, &y_title)
+                        },
+                        |ui| {
+                            let headers = ["#", "E, Eh", y_title.as_str()];
+                            let decimals = unit.decimals();
+                            let cell = |row: usize, col: usize| match col {
+                                0 => (row + 1).to_string(),
+                                1 if energies[row].is_finite() => format!("{:.8}", energies[row]),
+                                2 if energies[row].is_finite() => {
+                                    format!("{:.decimals$}", relative[row].1)
+                                }
+                                _ => "—".to_owned(),
+                            };
+                            let rows = frames.len();
+                            plots::table(ui, "energy table", &headers, rows, cell, position)
+                        },
+                    );
+                    chosen = picked.0.or(picked.1);
+                } else if !series.is_empty() {
+                    *series_choice = (*series_choice).min(series.len() - 1);
+                    if series.len() > 1 {
+                        egui::ComboBox::from_id_salt("window series")
+                            .selected_text(series[*series_choice].name.as_str())
+                            .show_ui(ui, |ui| {
+                                for (index, s) in series.iter().enumerate() {
+                                    ui.selectable_value(series_choice, index, &s.name);
+                                }
+                            });
+                    }
+                    let shown = &series[*series_choice];
+                    let points: Vec<(f64, f64)> = shown
+                        .x
+                        .iter()
+                        .copied()
+                        .zip(shown.y.iter().copied())
+                        .collect();
+                    let current = viewer.frame_at(shown.axis).and_then(|at| {
+                        points
+                            .iter()
+                            .enumerate()
+                            .min_by(|a, b| (a.1.0 - at).abs().total_cmp(&(b.1.0 - at).abs()))
+                            .map(|(i, _)| i)
+                    });
+                    let x_title = match shown.axis {
+                        SeriesAxis::Step => "step".to_owned(),
+                        SeriesAxis::Time => "time, ps".to_owned(),
+                    };
+                    let y_title = if shown.unit.is_empty() {
+                        shown.name.clone()
+                    } else {
+                        format!("{}, {}", shown.name, shown.unit)
+                    };
+                    let picked = plots::plot_and_table(
+                        ui,
+                        |ui, size| plots::line_plot(ui, &points, current, size, &x_title, &y_title),
+                        |ui| {
+                            let headers = [x_title.as_str(), y_title.as_str()];
+                            let cell = |row: usize, col: usize| {
+                                let (x, y) = points[row];
+                                plots::short(if col == 0 { x } else { y })
+                            };
+                            let rows = points.len();
+                            plots::table(ui, "series table", &headers, rows, cell, current)
+                        },
+                    );
+                    if let Some(i) = picked.0.or(picked.1)
+                        && let Some(frame) = viewer.frame_near(shown.axis, points[i].0, &frames)
+                    {
+                        chosen = frames.iter().position(|&f| f == frame);
+                    }
+                } else {
+                    ui.label("These frames have no energies.");
+                }
+            });
+        self.plot_window = open;
+        if self.energy_unit != old_unit {
+            self.viewer
+                .set_preference("energy_unit", self.energy_unit.label());
+        }
+        if let Some(at) = chosen {
+            self.viewer.set_frame(frames[at]);
+            self.player.playing = false;
         }
     }
 
@@ -872,13 +1204,14 @@ impl MolvizApp {
         let position = frames.iter().position(|&f| f == self.viewer.frame());
 
         let height = if self.touch { 76.0 } else { 60.0 };
+        let unit = self.energy_unit;
         let energies: Option<Vec<f64>> = self
             .viewer
             .energies()
             .map(|all| frames.iter().map(|&f| all[f]).collect());
         let energies = energies.filter(|e| e.iter().any(|v| v.is_finite()));
         if let Some(energies) = &energies {
-            if let Some(picked) = energy_plot(ui, energies, position, height) {
+            if let Some(picked) = energy_plot(ui, energies, position, unit, height) {
                 self.viewer.set_frame(frames[picked]);
                 self.player.playing = false;
             }
@@ -886,8 +1219,9 @@ impl MolvizApp {
             self.series_plot(ui, &frames, height);
         }
 
+        let has_plot = energies.is_some() || !self.viewer.series().is_empty();
         // Wide enough to pick any frame, not so wide that the row stops looking like one.
-        let slider_width = (ui.available_width() - 200.0).clamp(60.0, 900.0);
+        let slider_width = (ui.available_width() - 340.0).clamp(60.0, 900.0);
         let count = frames.len();
         centered(ui, "player", |ui| {
             if play_button(ui, self.player.playing)
@@ -897,14 +1231,18 @@ impl MolvizApp {
                 self.player.playing = !self.player.playing;
                 self.player.next_step = time;
             }
-            egui::ComboBox::from_id_salt("rate")
-                .width(if self.touch { 64.0 } else { 52.0 })
-                .selected_text(format!("{}/s", self.player.rate))
-                .show_ui(ui, |ui| {
-                    for rate in PLAYBACK_RATES {
-                        ui.selectable_value(&mut self.player.rate, rate, format!("{rate}/s"));
-                    }
-                });
+            let rate = egui::DragValue::new(&mut self.player.rate)
+                .range(RATES)
+                .speed(0.2)
+                .max_decimals(1)
+                .suffix(" fps");
+            let response = ui
+                .add(rate)
+                .on_hover_text("Frames per second: drag, or click and type");
+            if response.changed() {
+                let rate = self.player.rate.to_string();
+                self.viewer.set_preference("frames_per_second", &rate);
+            }
 
             let mut shown = position.map_or(1, |p| p + 1);
             ui.spacing_mut().slider_width = slider_width;
@@ -913,13 +1251,17 @@ impl MolvizApp {
                 self.viewer.set_frame(frames[shown - 1]);
                 self.player.playing = false;
             }
+            if has_plot {
+                ui.toggle_value(&mut self.plot_window, "Plot")
+                    .on_hover_text("The plot and a table of values in a window");
+            }
         });
         if let Some(energy) = self.viewer.energy() {
             let lowest = energies_lowest(self.viewer.energies(), &frames);
             ui.vertical_centered(|ui| {
                 ui.label(format!(
-                    "E = {energy:.6} Eh   ΔE = {:.2} kcal/mol",
-                    (energy - lowest) * KCAL_PER_HARTREE
+                    "E = {energy:.6} Eh   ΔE = {}",
+                    unit.format(energy - lowest)
                 ))
             });
         }
@@ -957,38 +1299,38 @@ impl MolvizApp {
         }
         self.draw_labels(ui, rect, time, options.background);
         self.draw_measurements(ui, rect, time, options.background);
+        self.selection_bar(ui, rect);
     }
 
-    /// The atoms picked and the measurements made, with their values, over the scene.
+    /// The atoms selected, numbered, and the measurements kept, with their values, over the
+    /// scene.
     fn draw_measurements(&self, ui: &egui::Ui, rect: Rect, time: f64, background: [u8; 3]) {
-        let picked = self.viewer.picked();
+        let selection = self.viewer.selection();
         let measurements = self.viewer.measurements();
-        if picked.is_empty() && measurements.is_empty() && self.viewer.measuring().is_none() {
+        if selection.is_empty() && measurements.is_empty() {
             return;
         }
         let positions = self.viewer.displayed_positions(time);
         let camera = &self.viewer.camera;
         let at = |i: usize| screen_point_unclipped(camera, *positions.get(i)?, rect);
         let painter = ui.painter_at(rect);
-        let light = background.iter().map(|&c| u32::from(c)).sum::<u32>() > 3 * 128;
-        let text = if light {
-            Color32::from_gray(20)
-        } else {
-            Color32::from_gray(240)
-        };
-        let accent = Color32::from_rgb(255, 170, 40);
+        let text = label_color(background);
+        let accent = Color32::from_rgb(255, 150, 20);
         let font = FontId::proportional(if self.touch { 15.0 } else { 13.0 });
-        for atoms in measurements {
-            let points: Option<Vec<egui::Pos2>> = atoms.iter().map(|&i| at(i)).collect();
-            let Some(points) = points else { continue };
+        let dashed = |points: &[egui::Pos2], color| {
             for pair in points.windows(2) {
                 painter.add(egui::Shape::dashed_line(
                     &[pair[0], pair[1]],
-                    egui::Stroke::new(1.5, accent),
+                    egui::Stroke::new(1.5, color),
                     5.0,
                     4.0,
                 ));
             }
+        };
+        for atoms in measurements {
+            let points: Option<Vec<egui::Pos2>> = atoms.iter().map(|&i| at(i)).collect();
+            let Some(points) = points else { continue };
+            dashed(&points, accent);
             let center =
                 points.iter().fold(Vec2::ZERO, |s, p| s + p.to_vec2()) / points.len() as f32;
             if let Some(value) = self.viewer.measurement_value(atoms) {
@@ -1001,24 +1343,59 @@ impl MolvizApp {
                 );
             }
         }
-        for &i in picked {
-            if let Some(p) = at(i) {
-                painter.circle_stroke(p, 9.0, egui::Stroke::new(2.0, accent));
-            }
-        }
-        if let Some(needed) = self.viewer.measuring() {
-            let what = match needed {
-                2 => "a distance",
-                3 => "an angle",
-                _ => "a dihedral",
-            };
+        let points: Vec<egui::Pos2> = selection.iter().filter_map(|&i| at(i)).collect();
+        let selected = Color32::from_rgb(0, 190, 255);
+        dashed(&points, selected);
+        let small = FontId::proportional(if self.touch { 13.0 } else { 11.0 });
+        for (number, point) in points.iter().enumerate() {
+            painter.circle_stroke(*point, 10.0, egui::Stroke::new(2.5, selected));
             painter.text(
-                rect.center_top() + vec2(0.0, 8.0),
-                Align2::CENTER_TOP,
-                format!("Click atoms for {what}: {} of {needed}", picked.len()),
-                font,
-                text,
+                *point + vec2(9.0, -9.0),
+                Align2::LEFT_BOTTOM,
+                (number + 1).to_string(),
+                small.clone(),
+                selected,
             );
+        }
+    }
+
+    /// What the atoms selected measure, over the top of the scene, with buttons to keep it on
+    /// screen or to clear the selection.
+    fn selection_bar(&mut self, ui: &egui::Ui, rect: Rect) {
+        let Some(label) = self.viewer.selection_label() else {
+            return;
+        };
+        let measures = self.viewer.selection().len() >= 2;
+        let mut keep = false;
+        let mut clear = false;
+        // At the bottom of the scene, away from the windows that open at the top.
+        egui::Area::new(egui::Id::unique("selection"))
+            .order(egui::Order::Middle)
+            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(rect.center_bottom() - vec2(0.0, 8.0))
+            .constrain_to(rect)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(label).monospace());
+                        if measures {
+                            keep = ui
+                                .button("Keep")
+                                .on_hover_text("Leave this on screen; it follows the frames")
+                                .clicked();
+                        }
+                        clear = ui
+                            .button("×")
+                            .on_hover_text("Clear the selection")
+                            .clicked();
+                    });
+                });
+            });
+        if keep {
+            self.viewer.keep_selection();
+        }
+        if clear {
+            self.viewer.clear_selection();
         }
     }
 
@@ -1167,13 +1544,8 @@ impl MolvizApp {
         if labels == Labels::None || elements.len() > MAX_LABELS {
             return;
         }
-        let light = background.iter().map(|&c| u32::from(c)).sum::<u32>() > 3 * 128;
-        let (text, shadow) = if light {
-            (Color32::from_gray(20), Color32::from_white_alpha(200))
-        } else {
-            (Color32::from_gray(240), Color32::from_black_alpha(200))
-        };
-        let font = FontId::proportional(if self.touch { 14.0 } else { 13.0 });
+        let text = label_color(background);
+        let font = FontId::proportional(if self.touch { 15.0 } else { 14.0 });
         let painter = ui.painter_at(rect);
         let positions = self.viewer.displayed_positions(time);
         let camera = &self.viewer.camera;
@@ -1184,15 +1556,6 @@ impl MolvizApp {
             ) else {
                 continue;
             };
-            for offset in [vec2(1.0, 1.0), vec2(-1.0, -1.0)] {
-                painter.text(
-                    at + offset,
-                    Align2::CENTER_CENTER,
-                    &label,
-                    font.clone(),
-                    shadow,
-                );
-            }
             painter.text(at, Align2::CENTER_CENTER, &label, font.clone(), text);
         }
     }
@@ -1258,9 +1621,8 @@ impl MolvizApp {
         if response.double_clicked() || space {
             self.viewer.reset_view();
         }
-        // While measuring, a click picks the atom under it.
-        if self.viewer.measuring().is_some()
-            && response.clicked()
+        // A click selects the atom under it, or clears the selection off the molecule.
+        if response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
         {
             let ndc = glam::Vec2::new(
@@ -1268,14 +1630,61 @@ impl MolvizApp {
                 1.0 - (pointer.y - rect.top()) / rect.height() * 2.0,
             );
             let (origin, direction) = self.viewer.camera.ray(ndc, rect.width() / rect.height());
-            if let Some(atom) = self.viewer.pick(origin, direction) {
-                self.viewer.pick_atom(atom);
+            match self.viewer.pick(origin, direction) {
+                Some(atom) => self.viewer.select_atom(atom),
+                None => self.viewer.clear_selection(),
             }
         }
         if !self.touch && move_by_keys(ui, &mut self.viewer.camera, rect.height()) {
             ui.ctx().request_repaint();
         }
     }
+}
+
+/// Text over the scene: dark on a light background, light on a dark one. No outline: on the
+/// colours of atoms, an outline blurs the letters more than it separates them.
+fn label_color(background: [u8; 3]) -> Color32 {
+    let light = background.iter().map(|&c| u32::from(c)).sum::<u32>() > 3 * 128;
+    if light {
+        Color32::from_gray(10)
+    } else {
+        Color32::from_gray(245)
+    }
+}
+
+/// A resizable window inside the content area, placed at `offset` from its top right corner.
+fn window(title: &str, content: Rect, offset: Vec2) -> egui::Window<'static> {
+    // Beside the molecule where there is room, over it on a phone.
+    let width = if content.width() > 900.0 {
+        (content.width() * 0.55).min(760.0)
+    } else {
+        content.width() - 24.0
+    };
+    let height = (content.height() * 0.5).clamp(240.0, 380.0);
+    egui::Window::new(title.to_owned())
+        .default_size([width, height])
+        // From the right, where it hides less of the side panel and the molecule.
+        .pivot(Align2::RIGHT_TOP)
+        .default_pos(content.right_top() + vec2(-offset.x, offset.y))
+        .resizable(true)
+        .constrain_to(content)
+}
+
+/// A drop-down list of `options`.
+fn choice<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    salt: &str,
+    value: &mut T,
+    options: &[T],
+    label: impl Fn(T) -> &'static str,
+) {
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(label(*value))
+        .show_ui(ui, |ui| {
+            for &option in options {
+                ui.selectable_value(value, option, label(option));
+            }
+        });
 }
 
 /// The last part of a path or URI, decoded enough to read.
@@ -1470,6 +1879,8 @@ impl MolvizApp {
             .show(ui, |ui| self.viewport(ui, frame));
         self.spectrum_window(ui);
         self.uv_window(ui);
+        self.plot_window(ui);
+        self.link_window(ui);
         self.atom_types_window(ui);
         if access == SectionsAccess::Drawer {
             self.drawer(ui);

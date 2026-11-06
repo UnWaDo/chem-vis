@@ -5,7 +5,6 @@
 struct Uniforms {
     view: mat4x4<f32>,
     projection: mat4x4<f32>,
-    bond_radius: f32,
     // How far along its mode each atom is now: positions are r + displacement * mode.
     displacement: f32,
     // Bonds longer than this are not drawn: across a periodic cell they join wrapped atoms.
@@ -135,6 +134,8 @@ struct BondVarying {
     @location(2) axis: vec3<f32>,
     @location(3) color_a: vec3<f32>,
     @location(4) color_b: vec3<f32>,
+    // Radius, and the length of a dash and a gap (zero for a solid tube).
+    @location(5) @interpolate(flat) shape: vec2<f32>,
 };
 
 @vertex
@@ -144,8 +145,9 @@ fn vs_bond(
     @location(1) b: vec3<f32>,
     @location(2) color_a: vec4<f32>,
     @location(3) color_b: vec4<f32>,
+    @location(6) shape: vec2<f32>,
 ) -> BondVarying {
-    return bond_vertex(vertex, a, b, color_a, color_b);
+    return bond_vertex(vertex, a, b, color_a, color_b, shape);
 }
 
 @vertex
@@ -157,9 +159,10 @@ fn vs_bond_vibrating(
     @location(3) color_b: vec4<f32>,
     @location(4) mode_a: vec3<f32>,
     @location(5) mode_b: vec3<f32>,
+    @location(6) shape: vec2<f32>,
 ) -> BondVarying {
     let d = u.displacement;
-    return bond_vertex(vertex, a + d * mode_a, b + d * mode_b, color_a, color_b);
+    return bond_vertex(vertex, a + d * mode_a, b + d * mode_b, color_a, color_b, shape);
 }
 
 fn bond_vertex(
@@ -168,6 +171,7 @@ fn bond_vertex(
     b: vec3<f32>,
     color_a: vec4<f32>,
     color_b: vec4<f32>,
+    shape: vec2<f32>,
 ) -> BondVarying {
     // A box around the cylinder, as a 14 vertex triangle strip. Unlike a quad it keeps covering the
     // cylinder when the bond points at the camera.
@@ -193,12 +197,13 @@ fn bond_vertex(
 
     var out: BondVarying;
     out.view_position = start + axis * corner.z
-        + (side * corner.x + other_side * corner.y) * u.bond_radius * 1.1;
+        + (side * corner.x + other_side * corner.y) * shape.x * 1.1;
     out.clip = u.projection * vec4<f32>(out.view_position, 1.0);
     out.start = start;
     out.axis = axis;
     out.color_a = linear(color_a.rgb);
     out.color_b = linear(color_b.rgb);
+    out.shape = shape;
     return out;
 }
 
@@ -218,7 +223,7 @@ fn fs_bond(in: BondVarying) -> Fragment {
     let distance2 = dot(origin, origin) - origin_along * origin_along;
     let closest2 = max(distance2 - b * b / a, 0.0);
 
-    let radius = u.bond_radius;
+    let radius = in.shape.x;
     let alpha = edge_alpha(sqrt(closest2) / radius);
     if alpha <= 0.0 {
         discard;
@@ -228,6 +233,11 @@ fn fs_bond(in: BondVarying) -> Fragment {
     let t = (-b - sqrt(max(b * b - a * c, 0.0))) / a;
     let height = origin_along + t * ray_along;
     if height < 0.0 || height > length {
+        discard;
+    }
+    // Dashes are centred on the bond, so that both ends look alike.
+    let dash = in.shape.y;
+    if dash > 0.0 && fract((height - 0.5 * length) / dash + 0.25) > 0.5 {
         discard;
     }
 
