@@ -14,9 +14,7 @@ use molviz_core::{
     detect_bonds,
 };
 use molviz_io::project::{self, Dataset};
-use molviz_render::{
-    BondOrder, OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData,
-};
+use molviz_render::{OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData};
 use molviz_vfs::{ArchiveKind, LocalDir, ReadSeek, Vfs};
 use settings::{ProjectSettings, Settings, Storage, remember, type_map_table};
 
@@ -53,8 +51,8 @@ pub enum AtomStyle {
     BallAndStick,
     Spacefill,
     Sticks,
-    /// After GaussView: its colours and proportions, bonds in one light colour with double,
-    /// triple and aromatic bonds drawn as such; on white rather than its blue.
+    /// After GaussView: its colours and proportions, thin bonds in one dark grey, thicker for
+    /// higher orders; on white rather than its blue.
     GaussView,
 }
 
@@ -86,7 +84,7 @@ impl AtomStyle {
 
     fn bond_radius(self) -> f32 {
         match self {
-            Self::GaussView => 0.1,
+            Self::GaussView => 0.045,
             _ => BOND_RADIUS,
         }
     }
@@ -96,7 +94,7 @@ impl AtomStyle {
         (self == Self::GaussView).then_some(GAUSSVIEW_BOND)
     }
 
-    /// Whether double, triple and aromatic bonds look different from single ones.
+    /// Whether double, triple and aromatic bonds are thicker than single ones.
     fn shows_bond_orders(self) -> bool {
         self == Self::GaussView
     }
@@ -106,7 +104,7 @@ impl AtomStyle {
             Self::BallAndStick => 0.1 + 0.3 * element.covalent_radius(),
             Self::Spacefill => element.vdw_radius(),
             Self::Sticks => BOND_RADIUS,
-            Self::GaussView => 0.16 + 0.22 * element.covalent_radius(),
+            Self::GaussView => 0.14 + 0.17 * element.covalent_radius(),
         }
     }
 }
@@ -1096,15 +1094,11 @@ impl Viewer {
                     Coloring::Element => None,
                 };
                 let (radii, colors, bonds) = style_atoms(self.style, &molecule.topology, charges);
-                let orders: Vec<BondOrder> = if self.style.shows_bond_orders() {
+                let bond_radii: Vec<f32> = if self.style.shows_bond_orders() {
+                    let radius = self.style.bond_radius();
                     bond_orders(&molecule.topology.elements, &molecule.positions, bonds)
                         .into_iter()
-                        .map(|order| match order {
-                            molviz_core::BondOrder::Single => BondOrder::Single,
-                            molviz_core::BondOrder::Double => BondOrder::Double,
-                            molviz_core::BondOrder::Triple => BondOrder::Triple,
-                            molviz_core::BondOrder::Aromatic => BondOrder::Aromatic,
-                        })
+                        .map(|order| radius * gaussview_thickness(order))
                         .collect()
                 } else {
                     Vec::new()
@@ -1118,7 +1112,7 @@ impl Viewer {
                         bonds,
                         bond_radius: self.style.bond_radius(),
                         bond_color: self.style.bond_color(),
-                        bond_orders: &orders,
+                        bond_radii: &bond_radii,
                     },
                 );
                 self.radii = radii;
@@ -1270,15 +1264,26 @@ fn charge_sets(mut sets: Vec<ChargeSet>, topology: &[f32]) -> Vec<ChargeSet> {
     sets
 }
 
-/// Bonds in the GaussView style: light and the same for all, as there.
-const GAUSSVIEW_BOND: [u8; 4] = [205, 205, 210, 255];
+/// Bonds in the GaussView style: thin, dark grey and the same for all, as there.
+const GAUSSVIEW_BOND: [u8; 4] = [110, 110, 110, 255];
 
-/// GaussView's colours where they differ from the usual ones: middle grey carbon, white
-/// hydrogen that its shading sets off from a white background, pure red and blue.
+/// How much thicker than single a bond is in the GaussView style: it shows the order by
+/// thickness alone.
+fn gaussview_thickness(order: molviz_core::BondOrder) -> f32 {
+    match order {
+        molviz_core::BondOrder::Single => 1.0,
+        molviz_core::BondOrder::Aromatic => 1.3,
+        molviz_core::BondOrder::Double => 1.6,
+        molviz_core::BondOrder::Triple => 2.1,
+    }
+}
+
+/// GaussView's colours where they differ from the usual ones: dark grey carbon, light grey
+/// hydrogen that shows on white, pure red and blue.
 fn gaussview_color(element: Element) -> [u8; 3] {
     match element.0 {
-        1 => [238, 238, 238],
-        6 => [140, 140, 140],
+        1 => [225, 225, 225],
+        6 => [100, 100, 100],
         7 => [30, 40, 255],
         8 => [255, 10, 10],
         9 | 17 => [40, 220, 40],

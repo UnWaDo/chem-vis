@@ -28,7 +28,7 @@ const BOND_COLOR_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![2 => Unorm8x4, 3 => Unorm8x4];
 const BOND_MODE_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![4 => Float32x3, 5 => Float32x3];
-const BOND_SHAPE_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![6 => Float32x2];
+const BOND_RADIUS_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![6 => Float32];
 const ARROW_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x3];
 const ARROW_INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
@@ -66,17 +66,6 @@ pub struct VibrationData<'a> {
     pub mode: &'a [[f32; 3]],
 }
 
-/// How a bond is drawn: one tube, two or three thinner ones side by side, or a tube and a dashed
-/// one for an aromatic bond.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BondOrder {
-    #[default]
-    Single,
-    Double,
-    Triple,
-    Aromatic,
-}
-
 /// What to draw. `positions`, `radii` and `colors` have one element per atom.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SceneData<'a> {
@@ -88,16 +77,9 @@ pub struct SceneData<'a> {
     pub bond_radius: f32,
     /// One colour for all bonds, sRGB; `None` colours each half as its atom.
     pub bond_color: Option<[u8; 4]>,
-    /// One for each bond, or empty to draw every bond as single.
-    pub bond_orders: &'a [BondOrder],
-}
-
-/// One cylinder of a bond: a multiple bond has several, side by side.
-#[derive(Debug, Clone, Copy)]
-struct Tube {
-    bond: u32,
-    /// Across the bond, in angstroms, in the plane of a neighbouring atom.
-    offset: f32,
+    /// The radius of each bond, as for showing bond orders by thickness; empty for
+    /// `bond_radius` for all.
+    pub bond_radii: &'a [f32],
 }
 
 #[repr(C)]
@@ -148,14 +130,6 @@ struct BondColors {
     b: [u8; 4],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct TubeShape {
-    radius: f32,
-    /// The length of a dash and a gap, in angstroms; zero for a solid tube.
-    dash: f32,
-}
-
 struct Target {
     size: (u32, u32),
     resolved: wgpu::Texture,
@@ -170,12 +144,9 @@ struct SceneBuffers {
     positions: wgpu::Buffer,
     styles: wgpu::Buffer,
     bonds: Vec<[u32; 2]>,
-    tubes: Vec<Tube>,
-    /// The bonded atoms of each atom, to lay multiple bonds in the plane of their neighbours.
-    neighbors: Vec<Vec<u32>>,
     bond_ends: wgpu::Buffer,
     bond_colors: wgpu::Buffer,
-    tube_shapes: wgpu::Buffer,
+    bond_radii: wgpu::Buffer,
     vibration: Option<VibrationBuffers>,
 }
 
@@ -307,7 +278,7 @@ impl SceneRenderer {
         let bond_ends = instance_layout(size_of::<BondEnds>(), &BOND_END_ATTRIBUTES);
         let bond_colors = instance_layout(size_of::<BondColors>(), &BOND_COLOR_ATTRIBUTES);
         let bond_modes = instance_layout(size_of::<BondEnds>(), &BOND_MODE_ATTRIBUTES);
-        let tube_shapes = instance_layout(size_of::<TubeShape>(), &BOND_SHAPE_ATTRIBUTES);
+        let bond_radii = instance_layout(size_of::<f32>(), &BOND_RADIUS_ATTRIBUTES);
         // Drawing the back of the box keeps bonds visible with the camera inside it.
         let bond_cull = Some(wgpu::Face::Front);
         let pipelines = Pipelines {
@@ -329,14 +300,14 @@ impl SceneRenderer {
                 "bonds",
                 "vs_bond",
                 "fs_bond",
-                &[bond_ends.clone(), bond_colors.clone(), tube_shapes.clone()],
+                &[bond_ends.clone(), bond_colors.clone(), bond_radii.clone()],
                 bond_cull,
             ),
             vibrating_bonds: pipeline(
                 "vibrating bonds",
                 "vs_bond_vibrating",
                 "fs_bond",
-                &[bond_ends, bond_colors, tube_shapes, bond_modes],
+                &[bond_ends, bond_colors, bond_radii, bond_modes],
                 bond_cull,
             ),
             arrows: pipeline(
@@ -377,7 +348,7 @@ impl SceneRenderer {
     pub fn set_scene(&mut self, device: &wgpu::Device, data: SceneData<'_>) {
         assert_eq!(data.positions.len(), data.radii.len());
         assert_eq!(data.positions.len(), data.colors.len());
-        assert!(data.bond_orders.is_empty() || data.bond_orders.len() == data.bonds.len());
+        assert!(data.bond_radii.is_empty() || data.bond_radii.len() == data.bonds.len());
         if data.positions.is_empty() {
             self.scene = None;
             return;
@@ -396,26 +367,23 @@ impl SceneRenderer {
             .zip(data.colors)
             .map(|(&radius, &color)| AtomStyle { radius, color })
             .collect();
-        let (tubes, shapes) = tubes(&data);
-        let bond_colors: Vec<_> = tubes
+        let bond_colors: Vec<_> = data
+            .bonds
             .iter()
-            .map(|tube| {
-                let [a, b] = data.bonds[tube.bond as usize];
-                match data.bond_color {
-                    Some(color) => BondColors { a: color, b: color },
-                    None => BondColors {
-                        a: data.colors[a as usize],
-                        b: data.colors[b as usize],
-                    },
-                }
+            .map(|&[a, b]| match data.bond_color {
+                Some(color) => BondColors { a: color, b: color },
+                None => BondColors {
+                    a: data.colors[a as usize],
+                    b: data.colors[b as usize],
+                },
             })
             .collect();
-        let mut neighbors = vec![Vec::new(); data.positions.len()];
-        for &[a, b] in data.bonds {
-            neighbors[a as usize].push(b);
-            neighbors[b as usize].push(a);
-        }
-        let bond_ends = tube_ends(&tubes, data.bonds, &neighbors, data.positions);
+        let bond_radii: Vec<f32> = if data.bond_radii.is_empty() {
+            vec![data.bond_radius; data.bonds.len()]
+        } else {
+            data.bond_radii.to_vec()
+        };
+        let bond_ends = bond_ends(data.bonds, data.positions);
         // A buffer may not be empty.
         let or_one = |bytes: &[u8], size: usize| -> Vec<u8> {
             if bytes.is_empty() {
@@ -430,8 +398,6 @@ impl SceneRenderer {
             positions: vertex_buffer("atom positions", bytemuck::cast_slice(data.positions)),
             styles: vertex_buffer("atom styles", bytemuck::cast_slice(&styles)),
             bonds: data.bonds.to_vec(),
-            tubes,
-            neighbors,
             bond_ends: vertex_buffer(
                 "bond ends",
                 &or_one(bytemuck::cast_slice(&bond_ends), size_of::<BondEnds>()),
@@ -440,9 +406,9 @@ impl SceneRenderer {
                 "bond colours",
                 &or_one(bytemuck::cast_slice(&bond_colors), size_of::<BondColors>()),
             ),
-            tube_shapes: vertex_buffer(
-                "tube shapes",
-                &or_one(bytemuck::cast_slice(&shapes), size_of::<TubeShape>()),
+            bond_radii: vertex_buffer(
+                "bond radii",
+                &or_one(bytemuck::cast_slice(&bond_radii), size_of::<f32>()),
             ),
             vibration: None,
         });
@@ -467,17 +433,7 @@ impl SceneRenderer {
                 usage: wgpu::BufferUsages::VERTEX,
             })
         };
-        let bond_modes: Vec<BondEnds> = scene
-            .tubes
-            .iter()
-            .map(|tube| {
-                let [a, b] = scene.bonds[tube.bond as usize];
-                BondEnds {
-                    a: data.mode[a as usize],
-                    b: data.mode[b as usize],
-                }
-            })
-            .collect();
+        let bond_modes = bond_ends(&scene.bonds, data.mode);
         let arrows: Vec<_> = data
             .positions
             .iter()
@@ -511,7 +467,7 @@ impl SceneRenderer {
         };
         assert_eq!(positions.len(), scene.atoms as usize);
         queue.write_buffer(&scene.positions, 0, bytemuck::cast_slice(positions));
-        let ends = tube_ends(&scene.tubes, &scene.bonds, &scene.neighbors, positions);
+        let ends = bond_ends(&scene.bonds, positions);
         queue.write_buffer(&scene.bond_ends, 0, bytemuck::cast_slice(&ends));
     }
 
@@ -597,10 +553,10 @@ impl SceneRenderer {
                 }
                 pass.draw(0..SPHERE_VERTICES, 0..scene.atoms);
 
-                if !scene.tubes.is_empty() {
+                if !scene.bonds.is_empty() {
                     pass.set_vertex_buffer(0, scene.bond_ends.slice(..));
                     pass.set_vertex_buffer(1, scene.bond_colors.slice(..));
-                    pass.set_vertex_buffer(2, scene.tube_shapes.slice(..));
+                    pass.set_vertex_buffer(2, scene.bond_radii.slice(..));
                     match vibration {
                         Some(vibration) => {
                             pass.set_pipeline(&pipelines.vibrating_bonds);
@@ -608,7 +564,7 @@ impl SceneRenderer {
                         }
                         None => pass.set_pipeline(&pipelines.bonds),
                     }
-                    pass.draw(0..BOND_VERTICES, 0..scene.tubes.len() as u32);
+                    pass.draw(0..BOND_VERTICES, 0..scene.bonds.len() as u32);
                 }
 
                 if let (Some(vibration), Some(_)) = (vibration, options.arrow_length)
@@ -755,106 +711,14 @@ fn arrow_mesh() -> Vec<ArrowVertex> {
     mesh
 }
 
-/// The tubes of each bond, with their shapes. A multiple bond gets thinner tubes, so that it is
-/// about as wide as a single one.
-fn tubes(data: &SceneData<'_>) -> (Vec<Tube>, Vec<TubeShape>) {
-    let r = data.bond_radius;
-    let mut tubes = Vec::with_capacity(data.bonds.len());
-    let mut shapes = Vec::with_capacity(data.bonds.len());
-    let solid = |radius| TubeShape { radius, dash: 0.0 };
-    for bond in 0..data.bonds.len() {
-        let order = data.bond_orders.get(bond).copied().unwrap_or_default();
-        let parts: &[(f32, TubeShape)] = match order {
-            BondOrder::Single => &[(0.0, solid(r))],
-            BondOrder::Double => &[(-r, solid(0.6 * r)), (r, solid(0.6 * r))],
-            BondOrder::Triple => &[
-                (-1.3 * r, solid(0.45 * r)),
-                (0.0, solid(0.45 * r)),
-                (1.3 * r, solid(0.45 * r)),
-            ],
-            // The dashed tube goes toward the neighbour, which is inside a ring.
-            BondOrder::Aromatic => &[
-                (-0.9 * r, solid(0.7 * r)),
-                (
-                    1.1 * r,
-                    TubeShape {
-                        radius: 0.45 * r,
-                        dash: 0.22,
-                    },
-                ),
-            ],
-        };
-        for &(offset, shape) in parts {
-            tubes.push(Tube {
-                bond: bond as u32,
-                offset,
-            });
-            shapes.push(shape);
-        }
-    }
-    (tubes, shapes)
-}
-
-/// The ends of each tube: those of its bond, moved across it for the tubes of a multiple bond.
-fn tube_ends(
-    tubes: &[Tube],
-    bonds: &[[u32; 2]],
-    neighbors: &[Vec<u32>],
-    positions: &[[f32; 3]],
-) -> Vec<BondEnds> {
-    let at = |i: u32| glam::Vec3::from(positions[i as usize]);
-    let mut across = (u32::MAX, glam::Vec3::ZERO);
-    tubes
+fn bond_ends(bonds: &[[u32; 2]], positions: &[[f32; 3]]) -> Vec<BondEnds> {
+    bonds
         .iter()
-        .map(|tube| {
-            let [a, b] = bonds[tube.bond as usize];
-            if tube.offset == 0.0 {
-                return BondEnds {
-                    a: positions[a as usize],
-                    b: positions[b as usize],
-                };
-            }
-            // The tubes of a bond come one after another: work the direction out once.
-            if across.0 != tube.bond {
-                across = (tube.bond, side_of(at(a), at(b), a, b, neighbors, at));
-            }
-            let shift = across.1 * tube.offset;
-            BondEnds {
-                a: (at(a) + shift).into(),
-                b: (at(b) + shift).into(),
-            }
+        .map(|&[a, b]| BondEnds {
+            a: positions[a as usize],
+            b: positions[b as usize],
         })
         .collect()
-}
-
-/// A unit vector across the bond from `a` to `b`, in the plane of a neighbouring atom and toward
-/// it; any perpendicular one for a bond without neighbours off its line.
-fn side_of(
-    pa: glam::Vec3,
-    pb: glam::Vec3,
-    a: u32,
-    b: u32,
-    neighbors: &[Vec<u32>],
-    at: impl Fn(u32) -> glam::Vec3,
-) -> glam::Vec3 {
-    let axis = (pb - pa).normalize_or_zero();
-    let candidates = neighbors[a as usize]
-        .iter()
-        .filter(|&&n| n != b)
-        .map(|&n| at(n) - pa)
-        .chain(
-            neighbors[b as usize]
-                .iter()
-                .filter(|&&n| n != a)
-                .map(|&n| at(n) - pb),
-        );
-    for to in candidates {
-        let side = to - axis * to.dot(axis);
-        if side.length_squared() > 1e-4 {
-            return side.normalize();
-        }
-    }
-    axis.any_orthonormal_vector()
 }
 
 fn clamp_size(size: (u32, u32), max: u32) -> (u32, u32) {
