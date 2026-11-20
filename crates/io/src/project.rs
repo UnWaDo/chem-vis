@@ -41,6 +41,7 @@ impl Format {
         match self {
             Self::Xyz => "xyz",
             Self::Orca => "orca",
+            Self::OrcaHessian => "orca-hessian",
             Self::Gaussian => "gaussian",
             Self::XtbLog => "xtb-log",
             Self::CrestLog => "crest-log",
@@ -57,6 +58,7 @@ impl Format {
         [
             Self::Xyz,
             Self::Orca,
+            Self::OrcaHessian,
             Self::Gaussian,
             Self::XtbLog,
             Self::CrestLog,
@@ -163,18 +165,22 @@ fn group_folder(folder: &str, files: &[(&str, Format, u64)]) -> Vec<Dataset> {
 
     // An ORCA job: its output and the files named after its input.
     for (i, &(path, _, _)) in of(Format::Orca) {
-        let job = stem(path);
+        let job = file_name(path).rsplit_once('.').map_or(file_name(path), |(base, _)| base);
+        let short = stem(path);
+        let unique_short = short != job && of(Format::Orca).all(|(j, f)| j == i || stem(f.0) != short);
         let members: Vec<usize> = files
             .iter()
             .enumerate()
             .filter(|&(j, &(other, format, _))| {
                 let name = file_name(other);
-                j != i
-                    && format != Format::Orca
-                    && (name.starts_with(&format!("{job}_trj."))
-                        || name == format!("{job}.hess")
-                        || name.starts_with(&format!("{job}.property"))
-                        || name == format!("{job}.xyz"))
+                let belongs = |base: &str| {
+                    name.starts_with(&format!("{base}_trj."))
+                        || (format == Format::OrcaHessian
+                            && name.eq_ignore_ascii_case(&format!("{base}.hess")))
+                        || name.starts_with(&format!("{base}.property"))
+                        || name == format!("{base}.xyz")
+                };
+                j != i && format != Format::Orca && (belongs(job) || (unique_short && belongs(short)))
             })
             .map(|(j, _)| j)
             .collect();
@@ -284,7 +290,7 @@ fn group_folder(folder: &str, files: &[(&str, Format, u64)]) -> Vec<Dataset> {
     // Everything else that has coordinates stands alone.
     for (i, &(path, format, _)) in files.iter().enumerate() {
         let alone =
-            !used[i] && !format.is_series() && !matches!(format, Format::XtbLog | Format::CrestLog);
+            !used[i] && !format.is_series() && !matches!(format, Format::XtbLog | Format::CrestLog | Format::OrcaHessian);
         if alone {
             used[i] = true;
             datasets.push(Dataset {
@@ -324,6 +330,7 @@ mod tests {
         let found = sets(&[
             ("ts/job.out", Format::Orca),
             ("ts/job_trj.xyz", Format::Xyz),
+            ("ts/job.hess", Format::OrcaHessian),
             ("ts/job.xyz", Format::Xyz),
             ("ts/other.xyz", Format::Xyz),
         ]);
@@ -332,7 +339,7 @@ mod tests {
             [
                 (
                     "ts/job.out".into(),
-                    vec!["ts/job.xyz".into(), "ts/job_trj.xyz".into()]
+                    vec!["ts/job.hess".into(), "ts/job.xyz".into(), "ts/job_trj.xyz".into()]
                 ),
                 ("ts/other.xyz".into(), vec![]),
             ]

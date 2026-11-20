@@ -9,6 +9,8 @@ pub type SourceError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Topology {
     pub elements: Vec<Element>,
+    /// Original numeric atom IDs in topology order, when provided by the format.
+    pub atom_ids: Vec<i64>,
     pub bonds: Vec<[u32; 2]>,
     /// As the file names them, such as "CA" in a PDB file.
     pub names: Vec<String>,
@@ -88,6 +90,47 @@ pub trait TrajectorySource: Send {
     fn read_frame(&mut self, index: usize) -> Result<Frame, SourceError>;
 }
 
+/// A range of lines in the original input file, one-based and inclusive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub start_line: u64,
+    pub end_line: u64,
+}
+
+/// A printed result or item of calculation metadata, retaining its printed precision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryEntry {
+    pub label: String,
+    pub value: String,
+    /// Empty for metadata, otherwise the unit as described by the output format.
+    pub unit: String,
+    pub source: SourceSpan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryBlock {
+    pub title: String,
+    pub entries: Vec<SummaryEntry>,
+    /// The smallest range containing the entries (including any intervening output).
+    pub source: SourceSpan,
+}
+
+/// A page of original source text, including the original line endings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLines {
+    pub first_line: u64,
+    pub text: String,
+    pub eof: bool,
+}
+
+/// Lazy access to the original text, independent of the trajectory's read position.
+/// Invalid UTF-8 is displayed with replacement characters. Binary files have no text source.
+pub trait TextSource: Send {
+    /// Reads at most `max_lines` starting at a one-based line number. Implementations may
+    /// return fewer lines to bound memory. An empty page with `eof` means past the end.
+    fn read_lines(&mut self, start_line: u64, max_lines: usize) -> Result<SourceLines, SourceError>;
+}
+
 /// What a parser managed to find in a file.
 pub struct CalcResult {
     pub topology: Topology,
@@ -105,6 +148,11 @@ pub struct CalcResult {
     pub charges: Vec<ChargeSet>,
     /// Excited states, as from TD-DFT; the last set the file prints.
     pub excitations: Option<Excitations>,
+    /// Calculation results and metadata with references into the original input.
+    pub summary: Vec<SummaryBlock>,
+    pub source: Option<Box<dyn TextSource>>,
+    /// Companion files used or left ambiguous while opening this dataset.
+    pub companion_notes: Vec<String>,
 }
 
 /// Partial charges of one scheme, such as Mulliken, in elementary charges.
@@ -152,6 +200,9 @@ impl CalcResult {
             type_table: BTreeMap::new(),
             charges: Vec::new(),
             excitations: None,
+            summary: Vec::new(),
+            source: None,
+            companion_notes: Vec::new(),
         }
     }
 
@@ -211,6 +262,8 @@ pub struct Mode {
     pub frequency: f64,
     /// In km/mol, where the file gives it.
     pub ir_intensity: Option<f64>,
+    /// Raman scattering activity in Å⁴/amu, where the file gives it (not an intensity).
+    pub raman_activity: Option<f64>,
     /// Cartesian displacement of each atom, in the file's normalisation.
     pub displacements: Vec<[f32; 3]>,
 }

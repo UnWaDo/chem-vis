@@ -2,6 +2,8 @@ package dev.molviz.app;
 
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -37,6 +39,24 @@ public class MainActivity extends NativeActivity {
     private static native void onInsets(int left, int top, int right, int bottom);
 
     private static native void onFileReady(String path);
+
+    private static native void onClipboard(String text);
+
+    /** Read only after the user presses Paste link, on the foreground UI thread. */
+    public void pasteLink() {
+        runOnUiThread(() -> {
+            try {
+                ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence text = clip.getItemAt(0).getText();
+                    if (text != null) onClipboard(text.toString());
+                }
+            } catch (Exception e) {
+                onFileFailed("Could not read the clipboard: " + e.getMessage());
+            }
+        });
+    }
 
     private static native void onFileFailed(String message);
 

@@ -17,6 +17,8 @@ pub enum Incoming {
     },
     /// The file could not be got at, for the user to read.
     Failed(String),
+    /// Clipboard text explicitly requested by the link form on platforms with native access.
+    PasteLink(String),
 }
 
 /// Where the platform puts what the app should open. It may be filled from any thread.

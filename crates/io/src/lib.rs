@@ -10,6 +10,8 @@ mod orca;
 mod pdb;
 pub mod project;
 mod steps;
+mod source;
+mod summary;
 mod text;
 mod xyz;
 
@@ -28,6 +30,7 @@ pub const HEAD_SIZE: u64 = 8192;
 pub enum Format {
     Xyz,
     Orca,
+    OrcaHessian,
     /// Also the `g98.out` that xtb writes.
     Gaussian,
     /// The console output of xtb or CREST, which has no coordinates.
@@ -65,6 +68,8 @@ pub enum ParseError {
         program: &'static str,
         instead: &'static str,
     },
+    #[error("ORCA Hessian companion file: open the matching ORCA output to view its printed geometry and modes")]
+    HessianCompanion,
     #[error("the file has no complete geometries")]
     NoFrames,
     #[error("line {line}: {message}")]
@@ -78,7 +83,9 @@ pub fn detect_format(head: &[u8]) -> Option<Format> {
     }
     let text = String::from_utf8_lossy(head);
     // ORCA and CREST print the banners of programs they call, so look for them first.
-    let format = if orca::looks_like_orca(&text) {
+    let format = if text.trim_start().lines().next().is_some_and(|line| line.trim_end() == "$orca_hessian_file") {
+        Format::OrcaHessian
+    } else if orca::looks_like_orca(&text) {
         Format::Orca
     } else if gaussian::looks_like_gaussian(&text) {
         Format::Gaussian
@@ -122,9 +129,16 @@ pub fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
 }
 
 fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
-    match format {
+    let (file, source) = if format == Format::Dcd {
+        (file, None)
+    } else {
+        let (file, source) = source::share(file);
+        (file, Some(source))
+    };
+    let mut result = match format {
         Format::Xyz => xyz::open(file),
         Format::Orca => orca::open(file),
+        Format::OrcaHessian => Err(ParseError::HessianCompanion),
         Format::Gaussian => gaussian::open(file),
         Format::Pdb => pdb::open(file),
         Format::Dcd => dcd::open(file),
@@ -146,7 +160,9 @@ fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseE
             program: "OpenMM reporter",
             instead: "the trajectory (DCD or PDB) next to it",
         }),
-    }
+    }?;
+    result.source = source;
+    Ok(result)
 }
 
 /// The logged quantities of log.lammps or an OpenMM CSV; nothing for other formats.
@@ -164,7 +180,7 @@ mod tests {
 
     #[test]
     fn formats_by_content() {
-        let cases: [(&str, Option<Format>); 11] = [
+        let cases: [(&str, Option<Format>); 12] = [
             ("\n   * O   R   C   A *\n", Some(Format::Orca)),
             (
                 " Entering Gaussian System, Link 0=g16\n",
@@ -178,6 +194,7 @@ mod tests {
                 "       |                 C R E S T                  |\n",
                 Some(Format::CrestLog),
             ),
+            ("$orca_hessian_file\n$hessian\n", Some(Format::OrcaHessian)),
             ("1\n\nH 0 0 0\n", Some(Format::Xyz)),
             (
                 "HETATM    1  O   HOH A   1       0.000   0.000   0.117  1.00  0.00           O\n",

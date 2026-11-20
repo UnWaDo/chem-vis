@@ -216,11 +216,33 @@ pub fn short(value: f64) -> String {
     format!("{value:.digits$}")
 }
 
-/// The IR spectrum of a set of modes: a line for each, as high as its intensity in km/mol, and
-/// Lorentzian bands of `band_width` cm-1 at half height. Returns the mode clicked.
-pub fn ir_spectrum(
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VibrationalSpectrum {
+    #[default]
+    Ir,
+    Raman,
+}
+
+impl VibrationalSpectrum {
+    pub fn label(self) -> &'static str {
+        match self { Self::Ir => "IR", Self::Raman => "Raman (КР)" }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self { Self::Ir => "km/mol", Self::Raman => "Å⁴/amu" }
+    }
+
+    pub fn intensity(self, mode: &Mode) -> Option<f64> {
+        match self { Self::Ir => mode.ir_intensity, Self::Raman => mode.raman_activity }
+    }
+}
+
+/// Stick intensities/activities and Lorentzian bands, with the selected mode marked above
+/// its peak. Raman uses the reported activities, not temperature/laser-dependent intensities.
+pub fn vibrational_spectrum(
     ui: &mut egui::Ui,
     modes: &[Mode],
+    kind: VibrationalSpectrum,
     current: Option<usize>,
     band_width: f64,
     axis: IrAxis,
@@ -230,14 +252,15 @@ pub fn ir_spectrum(
         .iter()
         .enumerate()
         .filter(|(_, mode)| mode.frequency > 0.0)
-        .filter_map(|(index, mode)| Some((index, mode.frequency, mode.ir_intensity?)))
+        .filter_map(|(index, mode)| Some((index, mode.frequency, kind.intensity(mode)?)))
+        .filter(|(_, frequency, intensity)| frequency.is_finite() && intensity.is_finite() && *intensity >= 0.0)
         .collect();
     if lines.is_empty() {
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         ui.painter().text(
             rect.center(),
             Align2::CENTER_CENTER,
-            "The file has no IR intensities for these modes",
+            format!("The file has no {} {} for these modes", kind.label(), if kind == VibrationalSpectrum::Ir { "intensities" } else { "activities" }),
             FontId::proportional(13.0),
             ui.visuals().weak_text_color(),
         );
@@ -266,9 +289,9 @@ pub fn ir_spectrum(
         ui,
         size,
         x_range,
-        (0.0, tallest * 1.08),
+        (0.0, tallest * 1.16),
         axis.label(),
-        "IR intensity, km/mol",
+        &format!("{}, {}", if kind == VibrationalSpectrum::Ir { "IR intensity" } else { "Raman activity" }, kind.unit()),
         Sense::click(),
     );
     let plot = area.rect;
@@ -308,6 +331,13 @@ pub fn ir_spectrum(
         );
     }
 
+    if let Some(&(_, frequency, intensity)) = lines.iter().find(|l| Some(l.0) == current) {
+        let at = pos2(area.x(axis.convert(frequency)), area.y(intensity.max(band(frequency) * scale)) - 7.0);
+        painter.circle_filled(at, 6.0, ui.visuals().extreme_bg_color);
+        painter.circle_filled(at, 4.0, MARKER_COLOR);
+        readout(ui, &area, at.x, format!("Selected: {:.1} {}", axis.convert(frequency), axis.unit()));
+    }
+
     // The line nearest the pointer, read out and picked by a click.
     let nearest = |px: f32| {
         lines
@@ -328,9 +358,10 @@ pub fn ir_spectrum(
             &area,
             pointer.x,
             format!(
-                "{:.decimals$} {}, {intensity:.1} km/mol",
+                "{:.decimals$} {}, {intensity:.2} {}",
                 axis.convert(frequency),
-                axis.unit()
+                axis.unit(),
+                kind.unit()
             ),
         );
     }
@@ -500,6 +531,7 @@ pub fn table(
     let mut clicked = None;
     let mut area = egui::ScrollArea::vertical()
         .id_salt(id)
+        .min_scrolled_height(0.0)
         .auto_shrink([false, false]);
     if let (true, Some(row)) = (follow, selected) {
         let spacing = ui.spacing().item_spacing.y;
@@ -559,7 +591,7 @@ pub fn plot_and_table<A, B>(
         let table_width = (available.x * 0.36).clamp(240.0, 420.0);
         ui.horizontal_top(|ui| {
             let size = vec2(available.x - table_width - 12.0, available.y);
-            let a = plot(ui, size.max(vec2(200.0, 160.0)));
+            let a = plot(ui, size);
             let b = ui
                 .vertical(|ui| {
                     ui.set_width(table_width);
@@ -571,15 +603,14 @@ pub fn plot_and_table<A, B>(
         })
         .inner
     } else {
-        let plot_height = (available.y * 0.55).max(160.0);
+        // Share the actual height on a phone/short window; old fixed minima pushed
+        // the table and its controls beyond the bottom of an overlay.
+        let plot_height = (available.y * 0.55)
+            .max(80.0)
+            .min((available.y - 64.0).max(50.0));
         let a = plot(ui, vec2(available.x, plot_height));
         ui.add_space(4.0);
-        let b = ui
-            .vertical(|ui| {
-                ui.set_min_height((available.y - plot_height - 8.0).max(120.0));
-                table(ui)
-            })
-            .inner;
+        let b = table(ui);
         (a, b)
     }
 }
@@ -605,7 +636,7 @@ mod tests {
         let picked = std::cell::Cell::new(None);
         let mut frame = |ui: &mut egui::Ui| {
             let origin = ui.next_widget_position();
-            if let Some(mode) = ir_spectrum(ui, modes, None, 20.0, axis, size) {
+            if let Some(mode) = vibrational_spectrum(ui, modes, VibrationalSpectrum::Ir, None, 20.0, axis, size) {
                 picked.set(Some(mode));
             }
             // Where the axes put the values, by drawing them again in the same place.
@@ -666,6 +697,48 @@ mod tests {
         assert_eq!(click_spectrum(&modes, 2500.0, IrAxis::Wavenumber), None);
         let without = [mode(1600.0, None)];
         assert_eq!(click_spectrum(&without, 1600.0, IrAxis::Wavenumber), None);
+    }
+
+    #[test]
+    fn selected_modes_get_a_dot_for_ir_and_raman_in_both_axes() {
+        let modes = [Mode {
+            frequency: 1600.0,
+            ir_intensity: Some(60.0),
+            raman_activity: Some(20.0),
+            ..Default::default()
+        }];
+        for kind in [VibrationalSpectrum::Ir, VibrationalSpectrum::Raman] {
+            for axis in IrAxis::ALL {
+                let context = egui::Context::default();
+                let output = context.run_ui(egui::RawInput::default(), |ui| {
+                    vibrational_spectrum(ui, &modes, kind, Some(0), 20.0, axis, vec2(562.0, 240.0));
+                });
+                let dots: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Circle(c) if c.fill == MARKER_COLOR => Some(c),
+                    _ => None,
+                }).collect();
+                assert_eq!(dots.len(), 1, "{kind:?} {axis:?}");
+                assert_eq!(dots[0].radius, 4.0);
+                assert!(dots[0].center.is_finite());
+                output.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn a_plot_with_a_long_table_stays_inside_a_short_narrow_overlay() {
+        let context = egui::Context::default();
+        context.run_ui(egui::RawInput::default(), |ui| {
+            let bounds = Rect::from_min_size(ui.next_widget_position(), vec2(320.0, 210.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
+            plot_and_table(
+                &mut child,
+                |ui, size| line_plot(ui, &[(1.0, 0.0), (2.0, 1.0)], None, size, "step", "energy"),
+                |ui| table(ui, "compact table", &["Step", "Value"], 100, |r, c| format!("{}", r + c), None),
+            );
+            assert!(child.min_rect().bottom() <= bounds.bottom() + 1.0, "{:?}", child.min_rect());
+            assert!(child.min_rect().right() <= bounds.right() + 1.0);
+        }).drop_without_applying_deltas();
     }
 
     #[test]

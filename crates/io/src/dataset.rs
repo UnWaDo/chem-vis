@@ -1,7 +1,7 @@
 //! A file together with the files next to it that complete it: the topology a DCD lacks, the
 //! types and bonds a LAMMPS dump lacks, and the quantities a simulation logged.
 
-use molviz_core::{CalcResult, Element, Series, Topology};
+use molviz_core::{CalcResult, Element, Topology};
 use molviz_vfs::{Entry, Vfs, parent};
 
 use crate::{Format, ParseError, detect_file_format, lammps, open_as, pdb, read_series};
@@ -22,16 +22,38 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
         .into_iter()
         .filter(|entry| entry.path != path)
         .collect();
-    let atoms = result.trajectory.num_atoms();
+    let notes = &mut result.companion_notes;
+    let topology = &mut result.topology;
     match format {
         Format::Dcd => {
-            if let Some(topology) = find_topology(vfs, path, &neighbours, atoms) {
-                result.topology = topology;
+            let atoms = topology.elements.len();
+            if let Some(pdb) = companion(path, &neighbours, "Topology", notes, |e| {
+                has_suffix(e, &[".pdb", ".ent"])
+            }, |p| {
+                let parsed = pdb::open(vfs.open(p).ok()?).ok()?;
+                (parsed.topology.elements.len() == atoms).then_some(parsed.topology)
+            }) {
+                *topology = pdb;
             }
         }
         Format::LammpsDump => {
-            if let Some(data) = find_data(vfs, path, &neighbours, atoms) {
-                complete_dump(&mut result.topology, data.topology);
+            if topology.atom_ids.is_empty() {
+                notes.push("Topology from data file unavailable: dump has no atom IDs.".into());
+            } else if let Some(data) = companion(path, &neighbours, "Topology", notes, |e| {
+                has_suffix(e, &[".data", ".lmp", ".dat"]) || basename(e).to_ascii_lowercase().starts_with("data")
+            }, |p| {
+                let mut file = vfs.open(p).ok()?;
+                if detect_file_format(file.as_mut()).ok()?? != Format::LammpsData {
+                    return None;
+                }
+                let data = lammps::read_data(file).ok()?;
+                let compatible = topology.atom_ids == data.topology.atom_ids
+                    && (topology.types.is_empty() || topology.types == data.topology.types)
+                    && topology.elements.iter().zip(&data.topology.elements)
+                        .all(|(&a, &b)| a == Element::UNKNOWN || b == Element::UNKNOWN || a == b);
+                compatible.then_some(data)
+            }) {
+                complete_dump(topology, data.topology);
                 result.type_table = data.types;
             }
         }
@@ -43,125 +65,137 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
         _ => None,
     };
     if let Some(wanted) = wanted {
-        result.series = find_series(vfs, path, &neighbours, wanted);
+        let extensions: &[&str] = if wanted == Format::LammpsLog {
+            &["log.lammps", ".lammps", ".log"]
+        } else {
+            &[".csv", ".txt", ".log"]
+        };
+        if let Some(series) = companion(path, &neighbours, "Time series", notes,
+            |e| has_suffix(e, extensions), |p| {
+                let mut file = vfs.open(p).ok()?;
+                if detect_file_format(file.as_mut()).ok()?? != wanted {
+                    return None;
+                }
+                read_series(file).ok().filter(|s| !s.is_empty())
+            }) {
+            result.series = series;
+        }
     }
     Ok(result)
 }
 
-/// The name without its folder and extensions, lower case.
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+fn has_suffix(path: &str, suffixes: &[&str]) -> bool {
+    let name = basename(path).to_ascii_lowercase();
+    suffixes.iter().any(|suffix| name.ends_with(suffix))
+}
+
 fn stem(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.split('.').next().unwrap_or(name).to_lowercase()
+    let name = basename(path);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem).to_lowercase()
 }
 
-/// How many leading characters two names share.
-fn shared_prefix(a: &str, b: &str) -> usize {
-    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+// Compare complete leading name components, so run1 and run10 are distinct.
+fn affinity(main: &str, candidate: &str) -> usize {
+    if main == candidate {
+        return usize::MAX;
+    }
+    let separators = ['_', '-', '.'];
+    main.split(separators)
+        .zip(candidate.split(separators))
+        .take_while(|(a, b)| a == b)
+        .count()
 }
 
-/// Neighbours with an extension of `extensions`, those sharing the start of the name first, and
-/// small ones before large ones, as a topology file is small and a trajectory large.
-fn candidates<'a>(path: &str, neighbours: &'a [Entry], extensions: &[&str]) -> Vec<&'a Entry> {
-    let own = stem(path);
-    let mut found: Vec<&Entry> = neighbours
-        .iter()
-        .filter(|entry| {
-            let lower = entry.path.to_lowercase();
-            extensions.iter().any(|e| lower.ends_with(e))
-        })
-        .collect();
-    found.sort_by_key(|entry| {
-        let related = shared_prefix(&own, &stem(&entry.path)) >= 3;
-        (!related, entry.size)
-    });
-    found.truncate(MAX_CANDIDATES);
-    found
-}
-
-fn find_topology(
-    vfs: &dyn Vfs,
-    path: &str,
+fn companion<T>(
+    main: &str,
     neighbours: &[Entry],
-    atoms: usize,
-) -> Option<Topology> {
-    candidates(path, neighbours, &[".pdb", ".ent"])
-        .into_iter()
-        .find_map(|entry| {
-            let result = pdb::open(vfs.open(&entry.path).ok()?).ok()?;
-            (result.topology.elements.len() == atoms).then_some(result.topology)
-        })
-}
-
-fn find_data(
-    vfs: &dyn Vfs,
-    path: &str,
-    neighbours: &[Entry],
-    atoms: usize,
-) -> Option<lammps::DataFile> {
-    let mut found = candidates(path, neighbours, &[".data", ".lmp", ".dat"]);
-    // Data files are often named data.*, with any extension.
-    let named: Vec<&Entry> = neighbours
-        .iter()
-        .filter(|e| stem(&e.path).starts_with("data"))
-        .filter(|e| !found.iter().any(|f| f.path == e.path))
-        .collect();
-    found.extend(named);
-    found.into_iter().find_map(|entry| {
-        let mut file = vfs.open(&entry.path).ok()?;
-        if detect_file_format(file.as_mut()).ok()?? != Format::LammpsData {
+    role: &str,
+    notes: &mut Vec<String>,
+    eligible: impl Fn(&str) -> bool,
+    read: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    let own = stem(main);
+    let mut candidates: Vec<_> = neighbours.iter().filter(|e| eligible(&e.path))
+        .map(|e| (affinity(&own, &stem(&e.path)), e.path.as_str())).collect();
+    candidates.sort_by_key(|&(score, path)| (std::cmp::Reverse(score), path));
+    let main_extension = std::path::Path::new(main).extension();
+    let peers: Vec<_> = neighbours.iter()
+        .filter(|e| main_extension.is_some() && std::path::Path::new(&e.path).extension() == main_extension && !eligible(&e.path))
+        .map(|e| stem(&e.path)).collect();
+    let mut tried = 0;
+    for group in candidates.chunk_by(|a, b| a.0 == b.0) {
+        tried += group.len();
+        if tried > MAX_CANDIDATES {
+            notes.push(format!("{role} not attached: too many candidates: {}",
+                group.iter().map(|&(_, p)| p).collect::<Vec<_>>().join(", ")));
             return None;
         }
-        let data = lammps::read_data(file).ok()?;
-        (data.topology.elements.len() == atoms).then_some(data)
-    })
+        let mut matched = Vec::new();
+        let mut value = None;
+        for &(_, path) in group {
+            let candidate_stem = stem(path);
+            if peers.iter().any(|peer| affinity(peer, &candidate_stem) > group[0].0) {
+                continue;
+            }
+            if let Some(data) = read(path) {
+                matched.push(path);
+                // Retain at most one parsed companion.
+                if matched.len() == 1 {
+                    value = Some(data);
+                }
+            }
+        }
+        match matched.as_slice() {
+            [] => continue,
+            [path] if peers.iter().any(|peer| affinity(peer, &stem(path)) == group[0].0) => {
+                notes.push(format!("{role} not attached: {path} also matches another trajectory."));
+                return None;
+            }
+            [path] => {
+                notes.push(format!("{role}: {path}"));
+                return value;
+            }
+            _ => {
+                notes.push(format!("{role} not attached: ambiguous candidates: {}", matched.join(", ")));
+                return None;
+            }
+        }
+    }
+    if !candidates.is_empty() {
+        notes.push(format!("{role}: no compatible file found."));
+    }
+    None
 }
 
 /// A dump has types, maybe elements and charges; the data file adds bonds and the types' masses.
 fn complete_dump(dump: &mut Topology, data: Topology) {
-    let has_elements = dump.elements.iter().all(|&e| e != Element::UNKNOWN);
     let types = if dump.types.is_empty() {
-        data.types.clone()
+        data.types
     } else {
-        dump.types.clone()
+        std::mem::take(&mut dump.types)
     };
-    let elements = if has_elements {
-        dump.elements.clone()
-    } else {
-        data.elements.clone()
-    };
+    let mut elements = std::mem::take(&mut dump.elements);
+    for (element, other) in elements.iter_mut().zip(data.elements) {
+        if *element == Element::UNKNOWN {
+            *element = other;
+        }
+    }
     let charges = if dump.charges.is_empty() {
         data.charges
     } else {
         std::mem::take(&mut dump.charges)
     };
     *dump = Topology {
+        atom_ids: data.atom_ids,
         types,
         charges,
         names: data.names,
         ..Topology::new(elements, data.bonds)
     };
-}
-
-fn find_series(vfs: &dyn Vfs, path: &str, neighbours: &[Entry], wanted: Format) -> Vec<Series> {
-    let extensions: &[&str] = match wanted {
-        Format::OpenMmCsv => &[".csv", ".txt", ".log"],
-        _ => &["log.lammps", ".lammps", ".log"],
-    };
-    let mut found = candidates(path, neighbours, extensions);
-    if wanted == Format::LammpsLog {
-        // "log.lammps" and "log.123.lammps" share no start with the trajectory's name.
-        found.sort_by_key(|e| !stem(&e.path).starts_with("log"));
-    }
-    found
-        .into_iter()
-        .find_map(|entry| {
-            let mut file = vfs.open(&entry.path).ok()?;
-            if detect_file_format(file.as_mut()).ok()?? != wanted {
-                return None;
-            }
-            read_series(file).ok().filter(|s| !s.is_empty())
-        })
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -204,6 +238,7 @@ END
         )
         .unwrap();
         let result = open_with_neighbors(&LocalDir::new(&dir), "water_traj.dcd").unwrap();
+        assert!(result.source.is_none(), "binary trajectories have no text source");
         assert_eq!(
             result.topology.elements,
             [Element(8), Element(1), Element(1)]
@@ -211,6 +246,12 @@ END
         assert_eq!(result.topology.bonds.len(), 2);
         assert_eq!(result.series.len(), 1);
         assert_eq!(result.series[0].name, "Temperature");
+        fs::write(dir.join("water_other.pdb"), TOPOLOGY).unwrap();
+        fs::copy(dir.join("water_data.csv"), dir.join("water_other.csv")).unwrap();
+        let ambiguous = open_with_neighbors(&LocalDir::new(&dir), "water_traj.dcd").unwrap();
+        assert_eq!(ambiguous.topology.elements, [Element::UNKNOWN; 3]);
+        assert!(ambiguous.series.is_empty());
+        assert!(ambiguous.companion_notes.iter().any(|n| n.contains("water_other.csv") && n.contains("water_data.csv")));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -234,11 +275,31 @@ END
             "LAMMPS (2 Aug 2023)\nunits real\n   Step Temp\n 0 300\n 10 310\nLoop time of 1\n",
         )
         .unwrap();
-        let result = open_with_neighbors(&LocalDir::new(&dir), "run.lammpstrj").unwrap();
+        let mut result = open_with_neighbors(&LocalDir::new(&dir), "run.lammpstrj").unwrap();
+        let original = fs::read_to_string(dir.join("run.lammpstrj")).unwrap();
+        assert_eq!(result.source.as_mut().unwrap().read_lines(1, 100).unwrap().text, original);
+        assert_eq!(result.trajectory.read_frame(0).unwrap().positions[1], [1.1, 0.0, 0.0]);
         assert_eq!(result.topology.elements, [Element(6), Element(8)]);
         assert_eq!(result.topology.bonds, [[0, 1]]);
         assert_eq!(result.type_table.len(), 2);
         assert_eq!(result.series[0].unit, "K");
+
+        let data = fs::read_to_string(dir.join("system.data")).unwrap();
+        let wrong = data.replace("1 1 0 0 0", "101 1 0 0 0")
+            .replace("2 2 1.1", "102 2 1.1").replace("1 1 1 2", "1 1 101 102");
+        fs::write(dir.join("system.data"), wrong).unwrap();
+        let open = || open_with_neighbors(&LocalDir::new(&dir), "run.lammpstrj").unwrap();
+        assert!(open().topology.bonds.is_empty());
+        assert_eq!(open().topology.elements, [Element::UNKNOWN; 2]);
+        fs::write(dir.join("system.data"), &data).unwrap();
+        fs::write(dir.join("other.data"), &data).unwrap();
+        let ambiguous = open();
+        assert!(ambiguous.topology.bonds.is_empty());
+        assert!(ambiguous.companion_notes.iter().any(|note| note.contains("other.data") && note.contains("system.data")));
+        fs::write(dir.join("run.data"), &data).unwrap();
+        let exact = open();
+        assert_eq!(exact.topology.bonds, [[0, 1]]);
+        assert!(exact.companion_notes.iter().any(|note| note == "Topology: run.data"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

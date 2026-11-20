@@ -1,8 +1,10 @@
 //! The egui interface. Kept thin so that it can be replaced by a native one without touching the
 //! core.
 
+mod auxiliary;
 mod inbox;
 mod plots;
+mod source;
 mod units;
 mod widgets;
 
@@ -14,11 +16,12 @@ use eframe::egui::{
 use eframe::egui_wgpu::{self, WgpuConfiguration, WgpuSetup};
 use glam::Vec3;
 use molviz_app::{AtomStyle, Coloring, Labels, Viewer};
-use molviz_core::{Element, FrameSetKind, Section, SeriesAxis};
+use molviz_core::{Element, FrameSetKind, Section, SeriesAxis, SourceSpan};
 use molviz_render::{OrbitCamera, SceneRenderer};
 
 pub use inbox::{Inbox, Incoming};
 use units::{EnergyUnit, IrAxis, UvAxis};
+use plots::VibrationalSpectrum;
 use widgets::{centered, energy_plot, mode_label, play_button, section_labels};
 
 /// Radians per point of drag.
@@ -68,6 +71,8 @@ pub struct Startup {
     pub safe_area: Option<SafeArea>,
     /// Controls sized for fingers, and the toolbar at the bottom, within reach of a thumb.
     pub touch: bool,
+    /// Explicit native clipboard request; replies through Incoming::PasteLink.
+    pub paste_link: Option<Box<dyn FnMut()>>,
 }
 
 /// The wgpu settings the renderer expects; `WGPU_BACKEND` overrides the choice of backend.
@@ -118,6 +123,7 @@ pub struct MolvizApp {
     inbox: Inbox,
     safe_area: Option<SafeArea>,
     touch: bool,
+    paste_link: Option<Box<dyn FnMut()>>,
     player: Player,
     /// The side panel of a wide window, which the user may hide.
     side_panel: bool,
@@ -130,6 +136,7 @@ pub struct MolvizApp {
     /// The window with the UV-Vis spectrum, and the widths of the bands of both spectra.
     uv_spectrum: bool,
     ir_width: f64,
+    vibrational_kind: VibrationalSpectrum,
     uv_width: f64,
     /// Which of the logged quantities the plot shows.
     series_choice: usize,
@@ -149,6 +156,8 @@ pub struct MolvizApp {
     busy: Option<String>,
     /// The form for a link to a Nextcloud share or a WebDAV folder, while shown.
     link_form: Option<LinkForm>,
+    source: source::SourceView,
+    auxiliary: [auxiliary::AuxiliaryWindow; 4],
 }
 
 /// What the user types to open a remote folder.
@@ -166,6 +175,7 @@ enum PanelTab {
     Files,
     /// The optimizations, sets of modes and so on of the file open.
     Sections,
+    Summary,
 }
 
 impl MolvizApp {
@@ -218,6 +228,7 @@ impl MolvizApp {
             inbox: startup.inbox,
             safe_area: startup.safe_area,
             touch: startup.touch,
+            paste_link: startup.paste_link,
             player: Player {
                 playing: false,
                 rate,
@@ -229,6 +240,7 @@ impl MolvizApp {
             atom_types: false,
             uv_spectrum: false,
             ir_width: widgets::IR_BAND_WIDTH,
+            vibrational_kind: VibrationalSpectrum::Ir,
             uv_width: widgets::UV_BAND_WIDTH,
             series_choice: 0,
             panel_tab: PanelTab::Sections,
@@ -241,6 +253,8 @@ impl MolvizApp {
             data_dir: startup.data_dir,
             busy: None,
             link_form: None,
+            source: source::SourceView::default(),
+            auxiliary: Default::default(),
         };
         app.after_open();
         Ok(app)
@@ -258,6 +272,11 @@ impl MolvizApp {
                     self.viewer.open_project(&name, &key, vfs, None);
                     self.after_open();
                 }
+                Incoming::PasteLink(text) => {
+                    if let Some(form) = &mut self.link_form {
+                        form.link = text.trim().to_owned();
+                    }
+                }
                 Incoming::Failed(message) => {
                     self.busy = None;
                     self.viewer.error = Some(message);
@@ -271,6 +290,7 @@ impl MolvizApp {
         self.player.playing = false;
         self.series_choice = 0;
         self.uv_state = None;
+        self.source = source::SourceView::default();
         self.panel_tab = if self.viewer.project().is_some() && self.viewer.name().is_none() {
             PanelTab::Files
         } else {
@@ -351,8 +371,9 @@ impl MolvizApp {
         let content = context.content_rect();
         let mut open = true;
         let mut submit = false;
-        let share = molviz_vfs::Remote::from_share_link(&form.link, "").is_some();
+        let paste_link = &mut self.paste_link;
         egui::Window::new("Open a link")
+            .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -367,6 +388,15 @@ impl MolvizApp {
                         .hint_text("https://cloud.example.org/s/…")
                         .desired_width(width),
                 );
+                if ui.button("Paste link").clicked() {
+                    if let Some(paste) = paste_link.as_mut() {
+                        paste();
+                    } else {
+                        link.request_focus();
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    }
+                }
+                let share = molviz_vfs::Remote::from_share_link(&form.link, "").is_some();
                 if !share && !form.link.trim().is_empty() {
                     ui.add(
                         egui::TextEdit::singleline(&mut form.user)
@@ -522,6 +552,15 @@ impl MolvizApp {
 
     /// Choosing the labels shown takes the old ones away; choosing them again hides them.
     fn view_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.add_enabled(self.viewer.has_source(), egui::Button::selectable(self.source.visible, "Source")).clicked() {
+            self.source.visible = !self.source.visible;
+            self.player.playing = false;
+            if self.source.visible && self.source.page.is_none() {
+                self.load_source(1, 1);
+            }
+            ui.close();
+        }
+        ui.separator();
         let has_charges = !self.viewer.charge_sets().is_empty();
         for choice in Labels::CHOICES {
             if choice == Labels::Charges && !has_charges {
@@ -578,7 +617,7 @@ impl MolvizApp {
         }
         ui.separator();
         if ui
-            .checkbox(&mut self.spectrum, "IR spectrum")
+            .checkbox(&mut self.spectrum, "Vibrational spectra")
             .on_hover_text("Of the set of frequencies looked at")
             .changed()
         {
@@ -628,6 +667,7 @@ impl MolvizApp {
     /// The UV-Vis spectrum of the excited states and a table of them, in a window of its own.
     fn uv_window(&mut self, ui: &egui::Ui) {
         if !self.uv_spectrum {
+            self.auxiliary[0].hide();
             return;
         }
         let Some(states) = self.viewer.excitations().map(|e| e.states.clone()) else {
@@ -635,13 +675,10 @@ impl MolvizApp {
             return;
         };
         let context = ui.ctx().clone();
-        let content = context.content_rect();
         let mut open = true;
         let old_axis = self.uv_axis;
         let (sigma, axis, state) = (&mut self.uv_width, &mut self.uv_axis, &mut self.uv_state);
-        window("UV-Vis spectrum", content, vec2(24.0, 80.0))
-            .open(&mut open)
-            .show(&context, |ui| {
+        self.auxiliary[0].show(&context, "uv spectrum", "UV-Vis spectrum", &mut open, self.touch, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     choice(ui, "uv axis", axis, &UvAxis::ALL, |a| a.unit());
                     ui.add(
@@ -685,21 +722,20 @@ impl MolvizApp {
     /// row animates that mode.
     fn spectrum_window(&mut self, ui: &egui::Ui) {
         if !self.spectrum {
+            self.auxiliary[1].hide();
             return;
         }
         let context = ui.ctx().clone();
-        let content = context.content_rect();
         let mut open = true;
         let mut picked = None;
         let old_axis = self.ir_axis;
         let current = self.viewer.mode();
         let modes = self.viewer.vibrations().map(|v| v.modes.clone());
-        let (axis, band_width) = (&mut self.ir_axis, &mut self.ir_width);
-        window("IR spectrum", content, vec2(12.0, 60.0))
-            .open(&mut open)
-            .show(&context, |ui| match &modes {
+        let (axis, band_width, kind) = (&mut self.ir_axis, &mut self.ir_width, &mut self.vibrational_kind);
+        self.auxiliary[1].show(&context, "vibrational spectra", "Vibrational spectra", &mut open, self.touch, |ui| match &modes {
                 Some(modes) => {
                     ui.horizontal_wrapped(|ui| {
+                        choice(ui, "vibrational kind", kind, &[VibrationalSpectrum::Ir, VibrationalSpectrum::Raman], |k| k.label());
                         choice(ui, "ir axis", axis, &IrAxis::ALL, |a| a.unit());
                         ui.add(
                             egui::Slider::new(band_width, 2.0..=100.0)
@@ -709,11 +745,12 @@ impl MolvizApp {
                     });
                     let axis = *axis;
                     let band_width = *band_width;
+                    let kind = *kind;
                     let chosen = plots::plot_and_table(
                         ui,
-                        |ui, size| plots::ir_spectrum(ui, modes, current, band_width, axis, size),
+                        |ui, size| plots::vibrational_spectrum(ui, modes, kind, current, band_width, axis, size),
                         |ui| {
-                            let headers = ["Mode", axis.unit(), "km/mol"];
+                            let headers = ["Mode", axis.unit(), kind.unit()];
                             let decimals = axis.decimals();
                             let cell = |row: usize, col: usize| {
                                 let mode = &modes[row];
@@ -724,8 +761,7 @@ impl MolvizApp {
                                         format!("{:.1} cm-1", mode.frequency)
                                     }
                                     1 => format!("{:.decimals$}", axis.convert(mode.frequency)),
-                                    _ => mode
-                                        .ir_intensity
+                                    _ => kind.intensity(mode)
                                         .map_or("—".to_owned(), |i| format!("{i:.2}")),
                                 }
                             };
@@ -751,6 +787,7 @@ impl MolvizApp {
     /// own: energies of an optimization or a scan, or what a simulation logged.
     fn plot_window(&mut self, ui: &egui::Ui) {
         if !self.plot_window {
+            self.auxiliary[2].hide();
             return;
         }
         let Some(set) = self.viewer.frames_in_view() else {
@@ -759,7 +796,6 @@ impl MolvizApp {
         };
         let (frames, kind) = (set.frames.clone(), set.kind);
         let context = ui.ctx().clone();
-        let content = context.content_rect();
         let mut open = true;
         let mut chosen = None;
         let old_unit = self.energy_unit;
@@ -778,10 +814,7 @@ impl MolvizApp {
         let series_choice = &mut self.series_choice;
         let unit = &mut self.energy_unit;
         let viewer = &self.viewer;
-        window(&title, content, vec2(36.0, 100.0))
-            .id(egui::Id::unique("plot window"))
-            .open(&mut open)
-            .show(&context, |ui| {
+        self.auxiliary[2].show(&context, "frame plot", &title, &mut open, self.touch, |ui| {
                 if let Some(energies) = &energies {
                     ui.horizontal(|ui| {
                         ui.label("ΔE in");
@@ -905,16 +938,21 @@ impl MolvizApp {
     fn panel_tabs(&mut self, ui: &mut egui::Ui, close: &str, hint: &str) -> bool {
         let has_files = self.viewer.project().is_some();
         let has_sections = !self.viewer.sections().is_empty();
-        if !has_files {
-            self.panel_tab = PanelTab::Sections;
-        } else if !has_sections {
-            self.panel_tab = PanelTab::Files;
+        let has_summary = self.viewer.name().is_some();
+        let current_available = match self.panel_tab {
+            PanelTab::Files => has_files,
+            PanelTab::Sections => has_sections,
+            PanelTab::Summary => has_summary,
+        };
+        if !current_available {
+            self.panel_tab = if has_sections { PanelTab::Sections } else if has_files { PanelTab::Files } else { PanelTab::Summary };
         }
         let mut closed = false;
         ui.horizontal(|ui| {
             for (tab, label, shown) in [
                 (PanelTab::Files, "Files", has_files),
                 (PanelTab::Sections, "Sections", has_sections),
+                (PanelTab::Summary, "Summary", has_summary),
             ] {
                 if shown {
                     ui.selectable_value(&mut self.panel_tab, tab, label);
@@ -932,6 +970,62 @@ impl MolvizApp {
         match self.panel_tab {
             PanelTab::Files => self.file_list(ui),
             PanelTab::Sections => self.section_list(ui),
+            PanelTab::Summary => self.summary_list(ui),
+        }
+    }
+
+    fn load_source(&mut self, first: u64, target: u64) -> bool {
+        if let Some(page) = self.viewer.source_lines(first, source::PAGE_LINES) {
+            self.source.set_page(page, target);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reveal_source(&mut self, span: SourceSpan) {
+        if self.load_source(span.start_line.saturating_sub(8).max(1), span.start_line) {
+            self.source.selected = Some(span);
+            self.source.visible = true;
+            self.player.playing = false;
+        }
+    }
+
+    fn summary_list(&mut self, ui: &mut egui::Ui) -> Picked {
+        let mut chosen = None;
+        egui::ScrollArea::vertical().id_salt("summary").auto_shrink([false, false]).show(ui, |ui| {
+            ui.strong(self.viewer.name().unwrap_or("No file"));
+            ui.label(format!("{} atoms · {} frames", self.viewer.num_atoms(), self.viewer.num_frames()));
+            for note in self.viewer.companion_notes() {
+                ui.label(note);
+            }
+            if self.viewer.summary().is_empty() {
+                ui.weak("No calculation summary is available in this format.");
+                if let Some(energy) = self.viewer.energy() {
+                    ui.label(format!("Frame energy: {energy:.8} Eh"));
+                }
+            } else {
+                ui.weak("Select a value to see its original source.");
+            }
+            for (index, block) in self.viewer.summary().iter().enumerate() {
+                egui::CollapsingHeader::new(&block.title).id_salt(("summary block", index)).default_open(true).show(ui, |ui| {
+                    for entry in &block.entries {
+                        let selected = self.source.selected == Some(entry.source);
+                        let text = format!("{}\n{} {}", entry.label, entry.value, entry.unit);
+                        let button = egui::Button::selectable(selected, text).wrap();
+                        if ui.add_sized([ui.available_width(), 0.0], button)
+                            .on_hover_text(format!("Source lines {}–{}", entry.source.start_line, entry.source.end_line)).clicked() {
+                            chosen = Some(entry.source);
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(span) = chosen {
+            self.reveal_source(span);
+            Picked::Frames
+        } else {
+            Picked::Nothing
         }
     }
 
@@ -982,9 +1076,16 @@ impl MolvizApp {
                     }
                     if !dataset.members.is_empty() {
                         ui.indent(&dataset.main, |ui| {
+                            if matches!(dataset.format.name(), "dcd" | "lammps-dump") {
+                                ui.weak("Companion candidates");
+                            }
                             for member in &dataset.members {
                                 let short = member.rsplit('/').next().unwrap_or(member);
                                 let open = current.as_deref() == Some(member.as_str());
+                                if dataset.format.name() == "orca" && short.to_ascii_lowercase().ends_with(".hess") {
+                                    ui.small(format!("{short} (Hessian)")).on_hover_text("Geometry and modes are read from the ORCA output.");
+                                    continue;
+                                }
                                 let text = egui::RichText::new(short).small();
                                 if ui.selectable_label(open, text).clicked() {
                                     chosen = Some(member.clone());
@@ -1095,10 +1196,17 @@ impl MolvizApp {
         let mut mode = self.viewer.mode();
         egui::ScrollArea::vertical()
             .id_salt("modes")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.selectable_value(&mut mode, None, "No vibration");
+                let width = ui.available_width();
+                let height = ui.spacing().interact_size.y;
+                if ui.add_sized([width, height], egui::Button::selectable(mode.is_none(), "No vibration")).clicked() {
+                    mode = None;
+                }
                 for (index, label) in modes.iter().enumerate() {
-                    ui.selectable_value(&mut mode, Some(index), label);
+                    if ui.add_sized([width, height], egui::Button::selectable(mode == Some(index), label)).clicked() {
+                        mode = Some(index);
+                    }
                 }
             });
         if mode != self.viewer.mode() {
@@ -1430,6 +1538,7 @@ impl MolvizApp {
     /// Elements for the numeric atom types of the file, as LAMMPS writes them.
     fn atom_types_window(&mut self, ui: &egui::Ui) {
         if !self.atom_types {
+            self.auxiliary[3].hide();
             return;
         }
         let types = self.viewer.atom_types();
@@ -1438,7 +1547,6 @@ impl MolvizApp {
             return;
         }
         let context = ui.ctx().clone();
-        let content = context.content_rect();
         let mut open = true;
         let mut chosen = None;
         let map = self.viewer.type_map().cloned().unwrap_or_default();
@@ -1446,14 +1554,9 @@ impl MolvizApp {
         let preset_name = &mut self.preset_name;
         let mut apply = None;
         let mut save = false;
-        egui::Window::new("Atom types")
-            .open(&mut open)
-            .default_pos(content.left_top() + vec2(12.0, 60.0))
-            .default_width(360.0)
-            .constrain_to(content)
-            .show(&context, |ui| {
+        self.auxiliary[3].show(&context, "atom types", "Atom types", &mut open, self.touch, |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(content.height() * 0.6)
+                    .max_height((ui.available_height() - 90.0).max(40.0))
                     .show(ui, |ui| {
                         egui::Grid::new("types").striped(true).show(ui, |ui| {
                             ui.strong("Type");
@@ -1529,13 +1632,12 @@ impl MolvizApp {
     }
 
     /// Labels of the atoms in sight; returns where they went.
-    fn draw_labels(&self, ui: &egui::Ui, rect: Rect, time: f64, background: [u8; 3]) -> Vec<Rect> {
+    fn draw_labels(&self, ui: &egui::Ui, rect: Rect, time: f64, _background: [u8; 3]) -> Vec<Rect> {
         let labels = self.viewer.labels;
         let elements = self.viewer.elements();
         if labels == Labels::None || elements.len() > MAX_LABELS {
             return Vec::new();
         }
-        let text = label_color(background);
         let font = FontId::proportional(if self.touch { 15.0 } else { 14.0 });
         let painter = ui.painter_at(rect);
         let positions = self.viewer.displayed_positions(time);
@@ -1582,7 +1684,8 @@ impl MolvizApp {
             ) else {
                 continue;
             };
-            let galley = painter.layout_no_wrap(label, font.clone(), text);
+            let [r, g, b] = self.viewer.atom_label_color(index);
+            let galley = painter.layout_no_wrap(label, font.clone(), Color32::from_rgb(r, g, b));
             let area = Rect::from_center_size(at, galley.size());
             let clashes: Vec<usize> = placed
                 .iter()
@@ -1601,7 +1704,7 @@ impl MolvizApp {
             }
         }
         for (area, _, _, galley) in &placed {
-            painter.galley(area.min, galley.clone(), text);
+            painter.galley(area.min, galley.clone(), Color32::WHITE);
         }
         let placed: Vec<Rect> = placed.into_iter().map(|p| p.0).collect();
         placed
@@ -1783,24 +1886,6 @@ fn label_color(background: [u8; 3]) -> Color32 {
     } else {
         Color32::from_gray(245)
     }
-}
-
-/// A resizable window inside the content area, placed at `offset` from its top right corner.
-fn window(title: &str, content: Rect, offset: Vec2) -> egui::Window<'static> {
-    // Beside the molecule where there is room, over it on a phone.
-    let width = if content.width() > 900.0 {
-        (content.width() * 0.55).min(760.0)
-    } else {
-        content.width() - 24.0
-    };
-    let height = (content.height() * 0.5).clamp(240.0, 380.0);
-    egui::Window::new(title.to_owned())
-        .default_size([width, height])
-        // From the right, where it hides less of the side panel and the molecule.
-        .pivot(Align2::RIGHT_TOP)
-        .default_pos(content.right_top() + vec2(-offset.x, offset.y))
-        .resizable(true)
-        .constrain_to(content)
 }
 
 /// A drop-down list of `options`.
@@ -2067,6 +2152,7 @@ impl MolvizApp {
     fn has_choices(&self) -> bool {
         let sections = self.viewer.sections();
         self.viewer.project().is_some()
+            || self.viewer.name().is_some()
             || sections.len() > 1
             || sections.iter().any(|s| matches!(s, Section::Vibrations(_)))
     }
@@ -2097,15 +2183,23 @@ impl MolvizApp {
         }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| self.viewport(ui, frame));
-        self.spectrum_window(ui);
-        self.uv_window(ui);
-        self.plot_window(ui);
-        self.link_window(ui);
-        self.atom_types_window(ui);
+            .show(ui, |ui| {
+                if self.source.visible {
+                    if let Some(first) = self.source.show(ui) {
+                        self.load_source(first, first);
+                    }
+                } else {
+                    self.viewport(ui, frame);
+                }
+            });
         if access == SectionsAccess::Drawer {
             self.drawer(ui);
         }
+        self.spectrum_window(ui);
+        self.uv_window(ui);
+        self.plot_window(ui);
+        self.atom_types_window(ui);
+        self.link_window(ui);
     }
 }
 

@@ -12,7 +12,7 @@ pub use element::Element;
 pub use model::{
     CalcResult, Cell, ChargeSet, Excitation, Excitations, Frame, FrameClock, FrameSet,
     FrameSetKind, InMemoryTrajectory, Mode, Section, Series, SeriesAxis, SourceError, Topology,
-    TrajectorySource, Vibrations,
+    TrajectorySource, Vibrations, SourceSpan, SummaryEntry, SummaryBlock, SourceLines, TextSource,
 };
 pub use typemap::{TypeInfo, TypeMap};
 

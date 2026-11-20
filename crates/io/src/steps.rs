@@ -236,6 +236,7 @@ pub(crate) fn mode(frequency: f64, ir_intensity: Option<f64>, column: &[f32]) ->
     Some(Mode {
         frequency,
         ir_intensity,
+        raman_activity: None,
         displacements: atoms.to_vec(),
     })
 }
@@ -267,6 +268,7 @@ mod tests {
             modes: vec![Mode {
                 frequency: 100.0,
                 ir_intensity: None,
+                raman_activity: None,
                 displacements: vec![[0.0; 3]; 2],
             }],
         }

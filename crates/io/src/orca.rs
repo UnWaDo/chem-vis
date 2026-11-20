@@ -25,6 +25,7 @@ enum Section {
     Frequencies,
     NormalModes,
     IrSpectrum,
+    RamanSpectrum,
     Charges(&'static str),
     Absorption,
 }
@@ -36,6 +37,7 @@ fn section(line: &str) -> Option<Section> {
         "VIBRATIONAL FREQUENCIES" => return Some(Section::Frequencies),
         "NORMAL MODES" => return Some(Section::NormalModes),
         "IR SPECTRUM" => return Some(Section::IrSpectrum),
+        "RAMAN SPECTRUM" => return Some(Section::RamanSpectrum),
         "MULLIKEN ATOMIC CHARGES" | "MULLIKEN ATOMIC CHARGES AND SPIN POPULATIONS" => {
             return Some(Section::Charges("Mulliken"));
         }
@@ -66,6 +68,7 @@ struct PendingVibrations {
     frequencies: Vec<f64>,
     columns: Vec<Vec<f32>>,
     intensities: Vec<(usize, f64)>,
+    activities: Vec<(usize, f64)>,
 }
 
 impl PendingVibrations {
@@ -86,7 +89,9 @@ impl PendingVibrations {
                     .iter()
                     .find(|(i, _)| *i == index)
                     .map(|&(_, v)| v);
-                mode(frequency, intensity, column)
+                let mut mode = mode(frequency, intensity, column)?;
+                mode.raman_activity = self.activities.iter().find(|(i, _)| *i == index).map(|&(_, v)| v);
+                Some(mode)
             })
             .collect();
         steps.add_vibrations(Vibrations {
@@ -98,7 +103,7 @@ impl PendingVibrations {
 }
 
 pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
-    let mut lines = Lines::new(BufReader::new(file));
+    let mut lines = Lines::with_summary(BufReader::new(file), crate::Format::Orca);
     let mut steps = Steps::default();
     let mut pending: Option<PendingVibrations> = None;
 
@@ -125,6 +130,7 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
                     frequencies: read_frequencies(&mut lines)?,
                     columns: Vec::new(),
                     intensities: Vec::new(),
+                    activities: Vec::new(),
                 });
             }
             Some(Section::NormalModes) => {
@@ -135,6 +141,11 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
             Some(Section::IrSpectrum) => {
                 if let Some(pending) = &mut pending {
                     pending.intensities = read_ir_spectrum(&mut lines)?;
+                }
+            }
+            Some(Section::RamanSpectrum) => {
+                if let Some(pending) = &mut pending {
+                    pending.activities = read_raman_spectrum(&mut lines)?;
                 }
             }
             Some(Section::Charges(scheme)) => {
@@ -150,7 +161,9 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
     if let Some(done) = pending {
         done.finish(&mut steps);
     }
-    steps.finish()
+    let mut result = steps.finish()?;
+    result.summary = lines.take_summary();
+    Ok(result)
 }
 
 pub(crate) enum Block<T> {
@@ -344,6 +357,30 @@ fn read_ir_spectrum(lines: &mut Lines<impl BufRead>) -> Result<Vec<(usize, f64)>
         }
     }
     Ok(intensities)
+}
+
+/// Activities are a separate observable from IR intensities; ORCA labels their column
+/// "Activity" and prints frequency, activity, then depolarization ratio after the colon.
+fn read_raman_spectrum(lines: &mut Lines<impl BufRead>) -> Result<Vec<(usize, f64)>, ParseError> {
+    let mut activities = Vec::new();
+    let mut has_activity = false;
+    let mut skipped = 0;
+    while let Some(line) = lines.next_line()? {
+        has_activity |= line.to_ascii_lowercase().contains("activity");
+        let entry = line.split_once(':').and_then(|(index, rest)| {
+            let index = index.trim().parse::<usize>().ok()?;
+            let value = rest.split_whitespace().nth(1)?.parse::<f64>().ok().filter(|v| v.is_finite())?;
+            Some((index, value))
+        });
+        match entry {
+            Some(entry) if has_activity => activities.push(entry),
+            Some(_) => break,
+            None if !activities.is_empty() => break,
+            None if skipped < MAX_PREAMBLE => skipped += 1,
+            None => break,
+        }
+    }
+    Ok(activities)
 }
 
 #[cfg(test)]

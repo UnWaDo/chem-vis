@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 /// Of every file written here.
 pub const SCHEMA_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 /// How many recent files and projects are remembered.
 const RECENT: usize = 12;
 /// Where a project keeps its settings when they are saved into its folder.
@@ -183,11 +184,13 @@ impl Storage {
 
     pub fn index(&self, key: &str) -> IndexCache {
         let file: IndexFile = Self::read(&self.project_file(key, "index.toml"));
-        if file.version > SCHEMA_VERSION {
+        if file.version > INDEX_VERSION {
             return IndexCache::new();
         }
+        let refresh_unknown = file.version < INDEX_VERSION;
         file.files
             .into_iter()
+            .filter(|(_, record)| !refresh_unknown || record.format.is_some())
             .map(|(path, record)| {
                 let format = record.format.as_deref().and_then(Format::from_name);
                 (
@@ -204,7 +207,7 @@ impl Storage {
 
     pub fn save_index(&self, key: &str, cache: &IndexCache) -> io::Result<()> {
         let file = IndexFile {
-            version: SCHEMA_VERSION,
+            version: INDEX_VERSION,
             files: cache
                 .iter()
                 .map(|(path, known)| {
@@ -342,6 +345,14 @@ mod tests {
         );
         storage.save_index("key", &cache).unwrap();
         assert_eq!(storage.index("key"), cache);
+        // Previously unknown Hessian files must be identified on the next scan.
+        let path = storage.project_file("key", "index.toml");
+        let mut legacy: IndexFile = Storage::read(&path);
+        legacy.version = 1;
+        Storage::write(&path, &legacy).unwrap();
+        let migrated = storage.index("key");
+        assert_eq!(migrated.get("md/a.dcd"), cache.get("md/a.dcd"));
+        assert!(!migrated.contains_key("notes.txt"));
         assert!(storage.index("other").is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

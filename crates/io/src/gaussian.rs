@@ -136,7 +136,7 @@ fn section(line: &str) -> Option<Section> {
 }
 
 pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
-    let mut lines = Lines::new(BufReader::new(file));
+    let mut lines = Lines::with_summary(BufReader::new(file), crate::Format::Gaussian);
     let mut steps: Vec<Step> = Vec::new();
     // Each set of modes with the step it belongs to.
     let mut mode_sets: Vec<(usize, Vec<Mode>)> = Vec::new();
@@ -280,7 +280,9 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
             }
         }
     }
-    collected.finish()
+    let mut result = collected.finish()?;
+    result.summary = lines.take_summary();
+    Ok(result)
 }
 
 /// The table under an orientation header:
@@ -391,6 +393,7 @@ fn read_modes(
 ) -> Result<Option<Vec<Mode>>, ParseError> {
     let count = frequencies.len();
     let mut intensities = vec![None; count];
+    let mut activities = vec![None; count];
     loop {
         let Some(line) = lines.next_line()? else {
             return Ok(None);
@@ -399,7 +402,12 @@ fn read_modes(
         if let Some(rest) = trimmed.strip_prefix("IR Inten") {
             let values = rest.trim_start().trim_start_matches('-').split_whitespace();
             for (slot, value) in intensities.iter_mut().zip(values) {
-                *slot = value.parse().ok();
+                *slot = value.parse::<f64>().ok().filter(|v| v.is_finite());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Raman Activ") {
+            let values = rest.trim_start().trim_start_matches('-').split_whitespace();
+            for (slot, value) in activities.iter_mut().zip(values) {
+                *slot = value.parse::<f64>().ok().filter(|v| v.is_finite());
             }
         } else if trimmed.starts_with("Atom") {
             break;
@@ -426,8 +434,13 @@ fn read_modes(
         frequencies
             .iter()
             .zip(intensities)
+            .zip(activities)
             .zip(&columns)
-            .filter_map(|((&frequency, intensity), column)| mode(frequency, intensity, column))
+            .filter_map(|(((&frequency, intensity), activity), column)| {
+                let mut mode = mode(frequency, intensity, column)?;
+                mode.raman_activity = activity;
+                Some(mode)
+            })
             .collect(),
     ))
 }

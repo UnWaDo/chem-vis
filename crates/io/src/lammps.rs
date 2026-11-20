@@ -224,6 +224,7 @@ pub(crate) fn read_data(file: Box<dyn ReadSeek>) -> Result<DataFile, ParseError>
         Vec::new()
     };
     let mut topology = Topology {
+        atom_ids: atom_rows.keys().copied().collect(),
         types: atom_types,
         charges,
         ..Topology::new(vec![Element::UNKNOWN; atom_rows.len()], bonds)
@@ -269,6 +270,7 @@ pub(crate) fn open_dump(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, Parse
     };
     let first = source.parse(0)?;
     let topology = Topology {
+        atom_ids: first.atom_ids,
         types: first.types,
         charges: first.charges,
         ..Topology::new(first.elements, Vec::new())
@@ -353,6 +355,7 @@ fn index_dump(reader: &mut impl BufRead) -> Result<(Vec<DumpSpan>, Vec<u64>, usi
 }
 
 struct DumpFrame {
+    atom_ids: Vec<i64>,
     frame: Frame,
     types: Vec<u32>,
     elements: Vec<Element>,
@@ -448,8 +451,13 @@ impl DumpSource {
             } else {
                 [x, y, z]
             };
+            let atom_id = match id {
+                Some(i) => Some(fields.get(i).and_then(|s| s.parse::<i64>().ok())
+                    .ok_or_else(|| malformed("invalid dump atom id"))?),
+                None => None,
+            };
             rows.push((
-                id.and_then(|i| fields.get(i)?.parse::<i64>().ok()),
+                atom_id,
                 atom_type.and_then(|i| fields.get(i)?.parse::<u32>().ok()),
                 element.and_then(|i| Element::from_symbol(fields.get(i)?)),
                 charge.and_then(|i| fields.get(i)?.parse::<f32>().ok()),
@@ -486,6 +494,7 @@ impl DumpSource {
         let mut frame = Frame::new(rows.iter().map(|row| row.4).collect());
         frame.cell = Some(cell);
         Ok(DumpFrame {
+            atom_ids: if index == 0 { rows.iter().filter_map(|row| row.0).collect() } else { Vec::new() },
             frame,
             types: if rows.iter().all(|row| row.1.is_some()) {
                 rows.iter().map(|row| row.1.unwrap_or(0)).collect()

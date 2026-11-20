@@ -7,6 +7,8 @@ pub(crate) struct Lines<R> {
     reader: R,
     buffer: Vec<u8>,
     line: String,
+    number: u64,
+    summary: Option<crate::summary::LogSummary>,
 }
 
 impl<R: BufRead> Lines<R> {
@@ -15,7 +17,17 @@ impl<R: BufRead> Lines<R> {
             reader,
             buffer: Vec::new(),
             line: String::new(),
+            number: 0,
+            summary: None,
         }
+    }
+
+    pub(crate) fn with_summary(reader: R, format: crate::Format) -> Self {
+        Self { summary: Some(crate::summary::LogSummary::new(format)), ..Self::new(reader) }
+    }
+
+    pub(crate) fn take_summary(&mut self) -> Vec<molviz_core::SummaryBlock> {
+        self.summary.take().map_or_else(Vec::new, |summary| summary.finish())
     }
 
     /// The next line without its line break. A last line without one is taken as cut off by a
@@ -28,7 +40,12 @@ impl<R: BufRead> Lines<R> {
         }
         self.line.clear();
         self.line.push_str(&String::from_utf8_lossy(&self.buffer));
-        Ok(Some(self.line.trim_end_matches(['\n', '\r'])))
+        self.number += 1;
+        let line = self.line.trim_end_matches(['\n', '\r']);
+        if let Some(summary) = &mut self.summary {
+            summary.observe(line, self.number);
+        }
+        Ok(Some(line))
     }
 }
 

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use glam::Vec3;
 use molviz_core::{
     CalcResult, Cell, ChargeSet, Element, Excitations, FrameClock, FrameSet, FrameSetKind, Section,
-    Series, SeriesAxis, Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, bond_orders,
+    Series, SeriesAxis, SourceLines, SummaryBlock, TextSource, Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, bond_orders,
     detect_bonds,
 };
 use molviz_io::project::{self, Dataset};
@@ -99,6 +99,18 @@ impl AtomStyle {
         self == Self::GaussView
     }
 
+    /// Label ink chosen from the atom colour, not the viewport background.
+    pub fn label_color(self, color: [u8; 3]) -> [u8; 3] {
+        // The sphere shader shades much of the surface below the base colour. Prefer white
+        // on mid/dark atoms (including carbon); keep black on hydrogen and pale metals.
+        let [r, g, b] = color.map(f32::from);
+        if 0.2126 * r + 0.7152 * g + 0.0722 * b < 155.0 {
+            [255; 3]
+        } else {
+            [0; 3]
+        }
+    }
+
     fn atom_radius(self, element: Element) -> f32 {
         match self {
             Self::BallAndStick => 0.1 + 0.3 * element.covalent_radius(),
@@ -176,6 +188,9 @@ struct Molecule {
     type_map: TypeMap,
     charges: Vec<ChargeSet>,
     excitations: Option<Excitations>,
+    summary: Vec<SummaryBlock>,
+    companion_notes: Vec<String>,
+    source: Option<Box<dyn TextSource>>,
     /// Whether the bonds are the file's own, which a change of types leaves alone.
     bonds_from_file: bool,
 }
@@ -233,6 +248,7 @@ pub struct Viewer {
     measurements: Vec<Vec<usize>>,
     /// Of the atoms as last drawn, for picking.
     radii: Vec<f32>,
+    colors: Vec<[u8; 4]>,
     /// Find bonds again whenever the geometry changes, as for a scan that breaks bonds.
     auto_rebond: bool,
     style: AtomStyle,
@@ -266,6 +282,7 @@ impl Viewer {
             selection: Vec::new(),
             measurements: Vec::new(),
             radii: Vec::new(),
+            colors: Vec::new(),
             auto_rebond: false,
             style: AtomStyle::default(),
             molecule: None,
@@ -539,6 +556,9 @@ impl Viewer {
                 type_table: result.type_table,
                 charges,
                 excitations: result.excitations,
+                summary: result.summary,
+                companion_notes: result.companion_notes,
+                source: result.source,
                 type_map,
             })
         });
@@ -559,6 +579,30 @@ impl Viewer {
 
     pub fn name(&self) -> Option<&str> {
         self.molecule.as_ref().map(|m| m.name.as_str())
+    }
+
+    pub fn summary(&self) -> &[SummaryBlock] {
+        self.molecule.as_ref().map_or(&[], |m| m.summary.as_slice())
+    }
+
+    pub fn companion_notes(&self) -> &[String] {
+        self.molecule.as_ref().map_or(&[], |m| &m.companion_notes)
+    }
+
+    pub fn has_source(&self) -> bool {
+        self.molecule.as_ref().is_some_and(|m| m.source.is_some())
+    }
+
+    /// Reads only one page of the original file, leaving trajectory seeking independent.
+    pub fn source_lines(&mut self, first: u64, count: usize) -> Option<SourceLines> {
+        let source = self.molecule.as_mut()?.source.as_mut()?;
+        match source.read_lines(first, count) {
+            Ok(lines) => Some(lines),
+            Err(error) => {
+                self.error = Some(format!("could not read the source: {error}"));
+                None
+            }
+        }
     }
 
     pub fn comment(&self) -> Option<&str> {
@@ -818,6 +862,9 @@ impl Viewer {
         }
         self.style = style;
         self.stale = Stale::Scene;
+        if self.fitted.as_ref().is_some_and(|f| f.camera == self.camera) {
+            self.fit_pending = true;
+        }
         if let Some(project) = &mut self.project {
             project.settings.style = Some(style.label().to_owned());
             self.save_project_settings();
@@ -959,6 +1006,11 @@ impl Viewer {
     /// The radii of the atoms as last drawn, in angstroms.
     pub fn atom_radii(&self) -> &[f32] {
         &self.radii
+    }
+
+    pub fn atom_label_color(&self, atom: usize) -> [u8; 3] {
+        let [r, g, b, _] = self.colors.get(atom).copied().unwrap_or([144, 144, 144, 255]);
+        self.style.label_color([r, g, b])
     }
 
     /// The atom a ray hits first, by the spheres as drawn.
@@ -1121,11 +1173,28 @@ impl Viewer {
                     },
                 );
                 self.radii = radii;
+                self.colors = colors;
             }
             (Stale::Positions, Some(molecule)) => {
                 renderer.update_positions(queue, &molecule.positions);
             }
             _ => {}
+        }
+        if let Some(molecule) = &self.molecule
+            && (self.stale != Stale::Nothing || molecule.mode.is_some())
+        {
+            let followed_fit = self.fitted.as_ref().is_some_and(|f| f.camera == self.camera);
+            let mut radii = self.radii.clone();
+            if let Some((_, mode)) = &molecule.mode {
+                let extent = self.amplitude + if self.show_arrows { ARROW_LENGTH } else { 0.0 };
+                for (radius, displacement) in radii.iter_mut().zip(mode) {
+                    *radius += Vec3::from(*displacement).length() * extent;
+                }
+            }
+            self.camera.update_atom_bounds(&molecule.positions, &radii);
+            if followed_fit && let Some(fitted) = &mut self.fitted {
+                fitted.camera = self.camera.clone();
+            }
         }
         // A new scene has no mode on the GPU.
         if let (true, Some(molecule)) = (new_scene || self.vibration_stale, &self.molecule) {
@@ -1149,8 +1218,15 @@ impl Viewer {
             .as_ref()
             .is_some_and(|fitted| fitted.camera == self.camera && fitted.aspect != aspect);
         if let (true, Some(molecule)) = (self.fit_pending || reshaped, &self.molecule) {
-            let (center, radius) = bounding_sphere(&molecule.positions);
-            self.camera.fit(center, radius, aspect);
+            let center = center_of_mass(&molecule.positions, &molecule.topology);
+            let (mut radii, _, _) = style_atoms(self.style, &molecule.topology, None);
+            // Reserve the animation's full swing when fitting a selected normal mode.
+            if let Some((_, mode)) = &molecule.mode {
+                for (radius, displacement) in radii.iter_mut().zip(mode) {
+                    *radius += Vec3::from(*displacement).length() * self.amplitude;
+                }
+            }
+            self.camera.fit_atoms(center, &molecule.positions, &radii, aspect);
             self.fit_pending = false;
             self.fitted = Some(Fitted {
                 camera: self.camera.clone(),
@@ -1297,14 +1373,30 @@ fn gaussview_color(element: Element) -> [u8; 3] {
     }
 }
 
-/// The centre of the bounding box and the radius around it, in angstroms.
-fn bounding_sphere(positions: &[[f32; 3]]) -> (Vec3, f32) {
-    let points = || positions.iter().map(|&p| Vec3::from(p));
-    let min = points().fold(Vec3::INFINITY, Vec3::min);
-    let max = points().fold(Vec3::NEG_INFINITY, Vec3::max);
-    let center = (min + max) / 2.0;
-    let radius = points().map(|p| p.distance(center)).fold(0.0, f32::max);
-    (center, radius + 2.0)
+/// Mass-weighted pivot using elemental weights; centroid if all elements are unknown.
+fn center_of_mass(positions: &[[f32; 3]], topology: &Topology) -> Vec3 {
+    let mut weighted = glam::DVec3::ZERO;
+    let mut total = 0.0_f64;
+    let mut centroid = glam::DVec3::ZERO;
+    let mut count = 0;
+    for (i, &position) in positions.iter().enumerate() {
+        let position = Vec3::from(position).as_dvec3();
+        if !position.is_finite() {
+            continue;
+        }
+        let mass = topology.elements.get(i).map_or(0.0, |e| e.mass()) as f64;
+        weighted += position * mass;
+        total += mass;
+        centroid += position;
+        count += 1;
+    }
+    if total > 0.0 {
+        (weighted / total).as_vec3()
+    } else if count > 0 {
+        (centroid / count as f64).as_vec3()
+    } else {
+        Vec3::ZERO
+    }
 }
 
 #[cfg(test)]
@@ -1411,6 +1503,7 @@ mod tests {
                 modes: vec![Mode {
                     frequency: 2100.0,
                     ir_intensity: None,
+                    raman_activity: None,
                     displacements: vec![[0.5, 0.0, 0.0], [-0.25, 0.0, 0.0]],
                 }],
             })
@@ -1697,9 +1790,33 @@ C 4 2.8 0
     }
 
     #[test]
-    fn bounding_sphere_covers_all_atoms() {
-        let (center, radius) = bounding_sphere(&[[0.0; 3], [4.0, 0.0, 0.0]]);
-        assert_eq!(center, Vec3::new(2.0, 0.0, 0.0));
-        assert!(radius >= 2.0);
+    fn fit_pivots_at_the_center_of_mass_after_panning_and_rotation() {
+        let mut viewer = viewer("2\n\nH 10 2 3\nO 12 2 3\n");
+        viewer.camera.pan(80.0, 50.0, 600.0);
+        viewer.camera.rotate(0.4, -0.3);
+        viewer.update_camera(1.5);
+        let expected_x = 10.0 + 2.0 * Element(8).mass() / (Element(1).mass() + Element(8).mass());
+        assert!((viewer.camera.target.x - expected_x).abs() < 1e-5);
+        assert!((viewer.camera.target.y - 2.0).abs() < 1e-5);
+        assert!(viewer.camera.to_screen(viewer.camera.target, 1.5).length() < 1e-5);
+        let target = viewer.camera.target;
+        viewer.camera.rotate(0.7, 0.2);
+        assert_eq!(viewer.camera.target, target);
+    }
+
+    #[test]
+    fn unknown_elements_use_a_finite_centroid() {
+        assert_eq!(center_of_mass(&[], &Topology::default()), Vec3::ZERO);
+        let topology = Topology::new(vec![Element::UNKNOWN; 2], vec![]);
+        assert_eq!(center_of_mass(&[[1.0; 3], [3.0; 3]], &topology), Vec3::splat(2.0));
+    }
+
+    #[test]
+    fn standard_styles_choose_readable_atom_ink() {
+        for style in AtomStyle::ALL {
+            assert_eq!(style.label_color([100; 3]), [255; 3]);
+            assert_eq!(style.label_color([225; 3]), [0; 3]);
+            assert_eq!(style.label_color([87, 89, 97]), [255; 3]);
+        }
     }
 }

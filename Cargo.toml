@@ -35,7 +35,7 @@ molviz-app = { path = "crates/app" }
 molviz-ui = { path = "crates/ui" }
 
 bytemuck = { version = "1", features = ["derive"] }
-eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts"] }
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
 glam = { version = "0.34", features = ["bytemuck"] }
 log = "0.4"
 pollster = "0.4"

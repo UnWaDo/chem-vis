@@ -56,6 +56,9 @@ fn android_main(app: AndroidApp) {
                 .map(|inset| inset.load(Ordering::Relaxed) as f32)
         })),
         touch: true,
+        paste_link: Some(Box::new(move || {
+            report(activity.call(c"pasteLink", c"()V", &[]));
+        })),
         ..Default::default()
     };
     let options = eframe::NativeOptions {
@@ -261,6 +264,17 @@ extern "system" fn Java_dev_molviz_app_MainActivity_onFileReady(
     // SAFETY: called by the JVM with a valid env and string.
     let path = unsafe { rust_string(env, path) };
     INBOX.push(Incoming::Open(path.into()));
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_molviz_app_MainActivity_onClipboard(
+    env: *mut JNIEnv,
+    _class: jclass,
+    text: jstring,
+) {
+    // SAFETY: called by the JVM with a valid env and non-null string.
+    let text = unsafe { rust_string(env, text) };
+    INBOX.push(Incoming::PasteLink(text));
 }
 
 #[unsafe(no_mangle)]

@@ -1,5 +1,5 @@
 //! Opens every file of a corpus of real outputs. Set MOLVIZ_CORPUS to a text file with one path per
-//! line (anything before the last tab is ignored); without it the test does nothing.
+//! line. Prefix a path with `open<TAB>` to require a successful parse. By default this exercises the bundled fixtures.
 //!
 //! No file may make a parser panic. The summary shows what each file gave.
 
@@ -9,19 +9,21 @@ use molviz_io::{Format, ParseError, detect_format};
 
 #[test]
 fn corpus() {
-    let Ok(list) = std::env::var("MOLVIZ_CORPUS") else {
-        return;
+    let list = match std::env::var_os("MOLVIZ_CORPUS") {
+        Some(path) => std::fs::read_to_string(path).expect("corpus list"),
+        None => ["water-opt-freq.gaussian.log", "water-opt-freq.orca.out", "water.xtb-g98.out"]
+            .map(|name| format!("open\t{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR")))
+            .join("\n"),
     };
-    let list = std::fs::read_to_string(list).expect("corpus list");
+    assert!(list.lines().any(|line| !line.trim().is_empty()), "empty corpus");
     let mut failures = Vec::new();
     let mut opened = 0;
     for line in list.lines().filter(|l| !l.trim().is_empty()) {
+        let required = line.starts_with("open\t");
         let path = Path::new(line.rsplit('\t').next().unwrap().trim());
-        let Ok(file) = std::fs::File::open(path) else {
-            continue;
-        };
+        let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let mut head = vec![0; 8192];
-        let read = std::io::Read::read(&mut &file, &mut head).unwrap_or(0);
+        let read = std::io::Read::read(&mut &file, &mut head).expect("read corpus file header");
         let format = detect_format(&head[..read]);
         // With the files next to it, as the app opens them.
         let folder = molviz_vfs::LocalDir::new(path.parent().unwrap_or(Path::new(".")));
@@ -35,7 +37,8 @@ fn corpus() {
                 let energies = result.energies.as_ref().map_or(0, |e| e.len());
                 // Every frame must be readable and of the same size, and sections must point at
                 // frames that exist.
-                for index in [0, frames - 1] {
+                assert!(frames > 0, "{}", path.display());
+                for index in 0..frames {
                     let frame = result.trajectory.read_frame(index).unwrap();
                     assert_eq!(frame.positions.len(), result.topology.elements.len());
                 }
@@ -79,7 +82,7 @@ fn corpus() {
                 );
             }
             Err(error) => {
-                let expected = matches!(
+                let expected = !required && matches!(
                     (format, &error),
                     (
                         Some(
@@ -89,7 +92,7 @@ fn corpus() {
                                 | Format::OpenMmCsv
                         ),
                         ParseError::NoCoordinates { .. }
-                    ) | (None, ParseError::UnknownFormat)
+                    ) | (Some(Format::OrcaHessian), ParseError::HessianCompanion) | (None, ParseError::UnknownFormat)
                 );
                 println!(
                     "{}\t{format:?}\t{error}\t{}",
@@ -103,4 +106,6 @@ fn corpus() {
         }
     }
     println!("{opened} opened, {} failed", failures.len());
+    assert!(failures.is_empty(), "unexpected parser failures: {failures:?}");
+    assert!(opened > 0, "corpus contained no readable coordinate files");
 }
