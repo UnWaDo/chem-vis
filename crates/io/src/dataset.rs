@@ -25,7 +25,7 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
     let notes = &mut result.companion_notes;
     let topology = &mut result.topology;
     match format {
-        Format::Dcd => {
+        Format::Dcd | Format::Xtc => {
             let atoms = topology.elements.len();
             if let Some(pdb) = companion(path, &neighbours, "Topology", notes, |e| {
                 has_suffix(e, &[".pdb", ".ent"])
@@ -60,7 +60,7 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
         _ => {}
     }
     let wanted = match format {
-        Format::Dcd | Format::Pdb => Some(Format::OpenMmCsv),
+        Format::Dcd | Format::Xtc | Format::Pdb => Some(Format::OpenMmCsv),
         Format::LammpsDump | Format::LammpsData => Some(Format::LammpsLog),
         _ => None,
     };
@@ -252,6 +252,33 @@ END
         assert_eq!(ambiguous.topology.elements, [Element::UNKNOWN; 3]);
         assert!(ambiguous.series.is_empty());
         assert!(ambiguous.companion_notes.iter().any(|n| n.contains("water_other.csv") && n.contains("water_data.csv")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_xtc_project_uses_its_pdb_and_reporter() {
+        let dir = folder("xtc");
+        // Content detection must also work without the conventional extension.
+        let path = "water_traj.bin";
+        let file = fs::File::create(dir.join(path)).unwrap();
+        molly::XTCWriter::new(file).write_frame(&molly::Frame {
+            positions: vec![0.0; 9],
+            ..Default::default()
+        }).unwrap();
+        fs::write(dir.join("water_topology.pdb"), TOPOLOGY).unwrap();
+        fs::write(dir.join("water_data.csv"), "#\"Time (ps)\",\"Temperature (K)\"\n0,300\n").unwrap();
+        let vfs = LocalDir::new(&dir);
+        let files = crate::project::scan(&vfs, &mut Default::default()).unwrap();
+        let sets = crate::project::group(&files);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].format, Format::Xtc);
+        assert_eq!(sets[0].main, path);
+        assert_eq!(sets[0].members, ["water_topology.pdb", "water_data.csv"]);
+        let mut result = open_with_neighbors(&vfs, path).unwrap();
+        assert_eq!(result.topology.elements, [Element(8), Element(1), Element(1)]);
+        assert_eq!(result.series[0].name, "Temperature");
+        assert!(result.trajectory.read_frame(0).unwrap().cell.is_none());
+        drop(result);
         fs::remove_dir_all(dir).unwrap();
     }
 

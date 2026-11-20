@@ -1076,7 +1076,7 @@ impl MolvizApp {
                     }
                     if !dataset.members.is_empty() {
                         ui.indent(&dataset.main, |ui| {
-                            if matches!(dataset.format.name(), "dcd" | "lammps-dump") {
+                            if matches!(dataset.format.name(), "dcd" | "xtc" | "lammps-dump") {
                                 ui.weak("Companion candidates");
                             }
                             for member in &dataset.members {

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 /// Of every file written here.
 pub const SCHEMA_VERSION: u32 = 1;
-const INDEX_VERSION: u32 = 2;
+const INDEX_VERSION: u32 = 3;
 /// How many recent files and projects are remembered.
 const RECENT: usize = 12;
 /// Where a project keeps its settings when they are saved into its folder.

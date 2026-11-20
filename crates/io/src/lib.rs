@@ -13,6 +13,7 @@ mod steps;
 mod source;
 mod summary;
 mod text;
+mod xtc;
 mod xyz;
 
 use std::io::{self, Read, SeekFrom};
@@ -39,6 +40,7 @@ pub enum Format {
     Pdb,
     /// Coordinates only; the atoms come from a file next to it.
     Dcd,
+    Xtc,
     LammpsData,
     LammpsDump,
     /// Thermodynamic output: series, no coordinates.
@@ -60,7 +62,7 @@ pub enum ParseError {
     Io(#[from] io::Error),
     #[error(
         "the file format is not recognised; supported are xyz (also from xtb and CREST), ORCA \
-         and Gaussian output, PDB, DCD, and LAMMPS data and dump files"
+         and Gaussian output, PDB, DCD, XTC, and LAMMPS data and dump files"
     )]
     UnknownFormat,
     #[error("this is the {program} output, which has no coordinates; open {instead}")]
@@ -80,6 +82,9 @@ pub enum ParseError {
 pub fn detect_format(head: &[u8]) -> Option<Format> {
     if dcd::looks_like_dcd(head) {
         return Some(Format::Dcd);
+    }
+    if xtc::looks_like_xtc(head) {
+        return Some(Format::Xtc);
     }
     let text = String::from_utf8_lossy(head);
     // ORCA and CREST print the banners of programs they call, so look for them first.
@@ -129,7 +134,7 @@ pub fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
 }
 
 fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
-    let (file, source) = if format == Format::Dcd {
+    let (file, source) = if matches!(format, Format::Dcd | Format::Xtc) {
         (file, None)
     } else {
         let (file, source) = source::share(file);
@@ -142,6 +147,7 @@ fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseE
         Format::Gaussian => gaussian::open(file),
         Format::Pdb => pdb::open(file),
         Format::Dcd => dcd::open(file),
+        Format::Xtc => xtc::open(file),
         Format::LammpsData => lammps::open_data(file),
         Format::LammpsDump => lammps::open_dump(file),
         Format::XtbLog => Err(ParseError::NoCoordinates {
@@ -158,7 +164,7 @@ fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseE
         }),
         Format::OpenMmCsv => Err(ParseError::NoCoordinates {
             program: "OpenMM reporter",
-            instead: "the trajectory (DCD or PDB) next to it",
+            instead: "the trajectory (DCD, XTC or PDB) next to it",
         }),
     }?;
     result.source = source;

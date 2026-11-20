@@ -47,6 +47,7 @@ impl Format {
             Self::CrestLog => "crest-log",
             Self::Pdb => "pdb",
             Self::Dcd => "dcd",
+            Self::Xtc => "xtc",
             Self::LammpsData => "lammps-data",
             Self::LammpsDump => "lammps-dump",
             Self::LammpsLog => "lammps-log",
@@ -64,6 +65,7 @@ impl Format {
             Self::CrestLog,
             Self::Pdb,
             Self::Dcd,
+            Self::Xtc,
             Self::LammpsData,
             Self::LammpsDump,
             Self::LammpsLog,
@@ -240,7 +242,7 @@ fn group_folder(folder: &str, files: &[(&str, Format, u64)]) -> Vec<Dataset> {
         .collect();
     let mut topologies = Vec::new();
     for (i, &(path, format, _)) in files.iter().enumerate() {
-        if used[i] || !matches!(format, Format::Dcd | Format::LammpsDump) {
+        if used[i] || !matches!(format, Format::Dcd | Format::Xtc | Format::LammpsDump) {
             continue;
         }
         let own = stem(path).to_lowercase();
@@ -259,14 +261,14 @@ fn group_folder(folder: &str, files: &[(&str, Format, u64)]) -> Vec<Dataset> {
                 j != i
                     && !used[j]
                     && match (format, f) {
-                        (Format::Dcd, Format::Pdb) => related(other) && size < TOPOLOGY_SIZE,
+                        (Format::Dcd | Format::Xtc, Format::Pdb) => related(other) && size < TOPOLOGY_SIZE,
                         (Format::LammpsDump, Format::LammpsData) => true,
                         _ => false,
                     }
             })
             .map(|(j, _)| j)
             .collect();
-        let wanted = if format == Format::Dcd {
+        let wanted = if matches!(format, Format::Dcd | Format::Xtc) {
             Format::OpenMmCsv
         } else {
             Format::LammpsLog
