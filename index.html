@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#181a20">
+<title>Molviz — molecular viewer</title>
+<style>
+  html,body,canvas { margin:0; width:100%; height:100%; overflow:hidden }
+  body { background:#181a20; color:#f4f4f6; font:16px/1.5 system-ui,sans-serif }
+  canvas { display:block; touch-action:none }
+  #status { position:absolute; inset:0; display:grid; place-content:center; padding:2rem; text-align:center }
+  #status[hidden] { display:none }
+</style>
+<canvas id="viewer" aria-label="Molviz molecular viewer"></canvas>
+<input type="file" id="picker" hidden>
+<div id="status" role="status">Loading Molviz…</div>
+<script type="module">
+  const status = document.querySelector("#status");
+  const canvas = document.querySelector("#viewer");
+  const picker = document.querySelector("#picker");
+  try {
+    if (!navigator.gpu || !await navigator.gpu.requestAdapter()) {
+      throw new Error("Molviz requires WebGPU. Enable hardware acceleration or open this page in a browser with WebGPU support.");
+    }
+    const { default: init, start, open_file } = await import("./static/b5c2311b1e6b21c7b806/molviz_web.js");
+    await init();
+    await start(canvas, picker);
+    status.hidden = true;
+    canvas.dataset.ready = "true";
+    async function open(file) {
+      if (!file) return;
+      try {
+        open_file(file.name, new Uint8Array(await file.arrayBuffer()));
+      } catch (err) {
+        status.textContent = "Could not open file: " + err.message;
+        status.hidden = false;
+        status.onclick = () => { status.hidden = true; };
+      }
+    }
+    picker.onchange = () => { const file = picker.files[0]; picker.value = ""; open(file); };
+    canvas.addEventListener("dragover", event => event.preventDefault());
+    canvas.addEventListener("drop", event => {
+      event.preventDefault();
+      open(event.dataTransfer.files[0]);
+    });
+  } catch (err) {
+    status.textContent = err.message || String(err);
+  }
+</script>
+</html>
