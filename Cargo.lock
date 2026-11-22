@@ -1418,6 +1418,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "molviz-web"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "molviz-ui",
+ "molviz-vfs",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

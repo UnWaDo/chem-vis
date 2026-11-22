@@ -46,6 +46,24 @@ cargo test --release -p molviz-io --test corpus -- --nocapture
 Раскладку телефона можно посмотреть на десктопе: `MOLVIZ_PHONE=0,90,0,70` включает крупные
 элементы управления и системные панели заданного размера в пикселях (слева, сверху, справа, снизу).
 
+## В браузере
+
+Веб-версия Molviz работает по HTTPS или на localhost в браузере с WebGPU. Откройте файл
+кнопкой в панели Molviz или перетащите его на холст. Можно открыть отдельный расчёт или
+архив проекта. Файлы обрабатываются на устройстве. Подключение к WebDAV доступно в нативном приложении.
+
+Для локальной сборки нужны Rust, цель `wasm32-unknown-unknown` и версия CLI wasm-bindgen из Cargo.lock.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --locked --version '=0.2.130'
+scripts/build-web.sh dist
+python3 -m http.server -d dist 8080
+```
+
+Откройте http://localhost:8080. Push в `main` запускает тесты и сборку в GitHub Actions.
+Ветка `site-dist` содержит готовые файлы для realismus.org и mirror.realismus.org.
+
 ## Форматы
 
 Формат определяется по содержимому, а не по расширению.

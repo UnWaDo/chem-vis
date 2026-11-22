@@ -2,9 +2,11 @@
 //! Nextcloud shares.
 
 mod archive;
+#[cfg(not(target_arch = "wasm32"))]
 mod webdav;
 
 pub use archive::{ArchiveKind, TarSource, ZipSource, open_archive};
+#[cfg(not(target_arch = "wasm32"))]
 pub use webdav::{Remote, WebDav};
 
 use std::fs::File;

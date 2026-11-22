@@ -114,6 +114,7 @@ pub struct MolvizApp {
     texture: Option<(egui::TextureId, (u32, u32))>,
     pick_file: Option<Box<dyn FnMut()>>,
     pick_folder: Option<Box<dyn FnMut()>>,
+    #[cfg(not(target_arch = "wasm32"))]
     reopen: Option<Reopen>,
     inbox: Inbox,
     safe_area: Option<SafeArea>,
@@ -144,14 +145,17 @@ pub struct MolvizApp {
     /// The excited state picked in the UV-Vis spectrum or its table.
     uv_state: Option<usize>,
     /// Where settings and the cache of remote projects are kept.
+    #[cfg(not(target_arch = "wasm32"))]
     data_dir: Option<PathBuf>,
     /// What is being done in the background, such as connecting to a server.
     busy: Option<String>,
     /// The form for a link to a Nextcloud share or a WebDAV folder, while shown.
+    #[cfg(not(target_arch = "wasm32"))]
     link_form: Option<LinkForm>,
 }
 
 /// What the user types to open a remote folder.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct LinkForm {
     link: String,
@@ -214,6 +218,7 @@ impl MolvizApp {
             texture: None,
             pick_file: startup.pick_file,
             pick_folder: startup.pick_folder,
+            #[cfg(not(target_arch = "wasm32"))]
             reopen: startup.reopen,
             inbox: startup.inbox,
             safe_area: startup.safe_area,
@@ -238,8 +243,10 @@ impl MolvizApp {
             ir_axis,
             uv_axis,
             uv_state: None,
+            #[cfg(not(target_arch = "wasm32"))]
             data_dir: startup.data_dir,
             busy: None,
+            #[cfg(not(target_arch = "wasm32"))]
             link_form: None,
         };
         app.after_open();
@@ -249,6 +256,11 @@ impl MolvizApp {
     fn open_incoming(&mut self) {
         for item in self.inbox.take() {
             match item {
+                Incoming::Bytes { name, bytes } => {
+                    self.viewer
+                        .open(&name, Box::new(std::io::Cursor::new(bytes)));
+                    self.after_open();
+                }
                 Incoming::Open(path) => {
                     self.viewer.open_local(&path);
                     self.after_open();
@@ -303,6 +315,7 @@ impl MolvizApp {
             ui.close();
             pick();
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if ui
             .button("Link…")
             .on_hover_text("A Nextcloud public link or a WebDAV folder")
@@ -311,11 +324,15 @@ impl MolvizApp {
             ui.close();
             self.link_form = Some(LinkForm::default());
         }
-        ui.separator();
-        self.recent_menu(ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ui.separator();
+            self.recent_menu(ui);
+        }
     }
 
     /// Connects to a remote folder in the background; the project arrives in the inbox.
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_remote(&mut self, link: String, user: String, password: String) {
         if self.busy.is_some() {
             return;
@@ -343,6 +360,7 @@ impl MolvizApp {
 
     /// The form for a link: a public link needs only a password if the share has one; another
     /// WebDAV folder may need a user name too.
+    #[cfg(not(target_arch = "wasm32"))]
     fn link_window(&mut self, ui: &egui::Ui) {
         let Some(form) = &mut self.link_form else {
             return;
@@ -400,6 +418,7 @@ impl MolvizApp {
     }
 
     /// Recent projects first, then files. A path opens directly; a URI needs the platform.
+    #[cfg(not(target_arch = "wasm32"))]
     fn recent_menu(&mut self, ui: &mut egui::Ui) {
         let entries: Vec<(bool, String)> = (self
             .viewer
@@ -1821,6 +1840,7 @@ fn choice<T: PartialEq + Copy>(
 }
 
 /// The last part of a path or URI, decoded enough to read.
+#[cfg(not(target_arch = "wasm32"))]
 fn display_name(entry: &str) -> String {
     let last = entry
         .trim_end_matches(['/', '\\'])
@@ -2046,10 +2066,13 @@ impl eframe::App for MolvizApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let dropped =
-            ui.input(|input| input.raw.dropped_files.first().map(|f| f.path().to_owned()));
-        if let Some(path) = dropped {
-            self.inbox.push(Incoming::Open(path));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let dropped =
+                ui.input(|input| input.raw.dropped_files.first().map(|f| f.path().to_owned()));
+            if let Some(path) = dropped {
+                self.inbox.push(Incoming::Open(path));
+            }
         }
         self.open_incoming();
 
@@ -2101,6 +2124,7 @@ impl MolvizApp {
         self.spectrum_window(ui);
         self.uv_window(ui);
         self.plot_window(ui);
+        #[cfg(not(target_arch = "wasm32"))]
         self.link_window(ui);
         self.atom_types_window(ui);
         if access == SectionsAccess::Drawer {

@@ -9,6 +9,7 @@ members = [
     "crates/ui",
     "shells/desktop",
     "shells/android",
+    "shells/web",
 ]
 # The Android shell is built with cargo-ndk, see scripts/build-apk.ps1.
 default-members = [

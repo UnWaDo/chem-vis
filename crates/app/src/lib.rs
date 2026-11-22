@@ -1,5 +1,6 @@
 //! Application state. Ties the parsers to the renderer and does not know which UI calls it.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 pub mod settings;
 
