@@ -194,6 +194,15 @@ pub struct Project {
 }
 
 impl Project {
+    #[cfg(target_arch = "wasm32")]
+    pub fn settings_download(&self) -> Result<String, String> {
+        let settings = ProjectSettings {
+            version: settings::SCHEMA_VERSION,
+            ..self.settings.clone()
+        };
+        toml::to_string(&settings).map_err(|e| e.to_string())
+    }
+
     /// Whether the settings can go into the project's folder.
     pub fn can_export(&self) -> bool {
         self.folder.is_some()
@@ -360,6 +369,11 @@ impl Viewer {
         vfs: Box<dyn Vfs>,
         folder: Option<PathBuf>,
     ) {
+        // Browser sources already supply fresh headers. Re-sniff them even if a file
+        // was replaced by one of the same size.
+        #[cfg(target_arch = "wasm32")]
+        let mut cache = project::IndexCache::new();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut cache = self
             .storage
             .as_ref()
@@ -372,6 +386,7 @@ impl Viewer {
                 return;
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(storage) = &self.storage {
             // The index is a cache: not saving it costs time, nothing else.
             let _ = storage.save_index(key, &cache);
@@ -381,13 +396,30 @@ impl Viewer {
             .as_ref()
             .map(|s| s.project(key, folder.as_deref()))
             .unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        let settings = if settings.version == 0 {
+            use std::io::Read;
+            vfs.open(settings::FOLDER_SETTINGS)
+                .ok()
+                .and_then(|f| {
+                    let mut text = String::new();
+                    f.take(1 << 20).read_to_string(&mut text).ok()?;
+                    toml::from_str::<ProjectSettings>(&text).ok()
+                })
+                .filter(|s| s.version <= settings::SCHEMA_VERSION)
+                .unwrap_or(settings)
+        } else {
+            settings
+        };
+        self.close_project();
         if let Some(style) = settings.style.as_deref().and_then(AtomStyle::from_label) {
             self.set_style(style);
         }
         let datasets = project::group(&files);
+        let mut settings = settings;
         let open = settings
             .last_dataset
-            .clone()
+            .take()
             .filter(|last| files.iter().any(|(entry, _)| &entry.path == last))
             .or_else(|| (datasets.len() == 1).then(|| datasets[0].main.clone()));
         self.project = Some(Project {
@@ -424,6 +456,15 @@ impl Viewer {
         let Some(project) = &self.project else {
             return;
         };
+        #[cfg(target_arch = "wasm32")]
+        match project.vfs.ready_to_open(path) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        }
         let result = molviz_io::open_with_neighbors(project.vfs.as_ref(), path);
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
         let overrides = project.settings.type_map();
@@ -446,6 +487,18 @@ impl Viewer {
             project.settings.last_dataset = Some(path.to_owned());
         }
         self.save_project_settings();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn finish_browser_open(&mut self) -> bool {
+        let Some(result) = self.project.as_ref().and_then(|p| p.vfs.completed_open()) else {
+            return false;
+        };
+        match result {
+            Ok(path) => self.open_project_file(&path),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+        true
     }
 
     /// Saves the project's settings into its folder, where they then take precedence.
@@ -500,6 +553,15 @@ impl Viewer {
         let folder = LocalDir::new(folder.unwrap_or(Path::new(".")));
         let result = molviz_io::open_with_neighbors(&folder, &name);
         self.show(&name, result);
+    }
+
+    pub fn open_named_file(&mut self, name: &str, key: &str, bytes: Vec<u8>) {
+        self.open(name, Box::new(Cursor::new(bytes)));
+        if self.error.is_none() {
+            self.close_project();
+            remember(&mut self.settings.recent_files, key);
+            self.save_settings();
+        }
     }
 
     /// Replaces the molecule on success; on failure the current one stays.

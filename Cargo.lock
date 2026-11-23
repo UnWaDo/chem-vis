@@ -1356,6 +1356,7 @@ dependencies = [
  "pollster 0.4.0",
  "serde",
  "toml",
+ "web-sys",
  "wgpu",
 ]
 
@@ -1422,6 +1423,8 @@ name = "molviz-web"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "js-sys",
+ "molviz-io",
  "molviz-ui",
  "molviz-vfs",
  "wasm-bindgen",

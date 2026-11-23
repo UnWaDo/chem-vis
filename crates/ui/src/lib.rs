@@ -48,6 +48,11 @@ pub type SafeArea = Box<dyn Fn() -> [f32; 4]>;
 /// Opens again a recent project of the platform's own sources, by its URI.
 pub type Reopen = Box<dyn FnMut(&str)>;
 
+#[cfg(target_arch = "wasm32")]
+pub type BrowserConnect = Box<dyn FnMut(&str, &str, &str, &str)>;
+#[cfg(target_arch = "wasm32")]
+pub type DownloadSettings = Box<dyn FnMut(&str)>;
+
 /// What the platform shell provides.
 #[derive(Default)]
 pub struct Startup {
@@ -60,6 +65,10 @@ pub struct Startup {
     pub pick_folder: Option<Box<dyn FnMut()>>,
     /// Opens again a recent project of the platform's own sources, by its URI.
     pub reopen: Option<Reopen>,
+    #[cfg(target_arch = "wasm32")]
+    pub connect: Option<BrowserConnect>,
+    #[cfg(target_arch = "wasm32")]
+    pub download_settings: Option<DownloadSettings>,
     pub inbox: Inbox,
     /// Where settings, recent files and project indexes are kept.
     pub data_dir: Option<PathBuf>,
@@ -114,8 +123,11 @@ pub struct MolvizApp {
     texture: Option<(egui::TextureId, (u32, u32))>,
     pick_file: Option<Box<dyn FnMut()>>,
     pick_folder: Option<Box<dyn FnMut()>>,
-    #[cfg(not(target_arch = "wasm32"))]
     reopen: Option<Reopen>,
+    #[cfg(target_arch = "wasm32")]
+    connect: Option<BrowserConnect>,
+    #[cfg(target_arch = "wasm32")]
+    download_settings: Option<DownloadSettings>,
     inbox: Inbox,
     safe_area: Option<SafeArea>,
     touch: bool,
@@ -150,12 +162,10 @@ pub struct MolvizApp {
     /// What is being done in the background, such as connecting to a server.
     busy: Option<String>,
     /// The form for a link to a Nextcloud share or a WebDAV folder, while shown.
-    #[cfg(not(target_arch = "wasm32"))]
     link_form: Option<LinkForm>,
 }
 
 /// What the user types to open a remote folder.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct LinkForm {
     link: String,
@@ -218,8 +228,11 @@ impl MolvizApp {
             texture: None,
             pick_file: startup.pick_file,
             pick_folder: startup.pick_folder,
-            #[cfg(not(target_arch = "wasm32"))]
             reopen: startup.reopen,
+            #[cfg(target_arch = "wasm32")]
+            connect: startup.connect,
+            #[cfg(target_arch = "wasm32")]
+            download_settings: startup.download_settings,
             inbox: startup.inbox,
             safe_area: startup.safe_area,
             touch: startup.touch,
@@ -246,7 +259,6 @@ impl MolvizApp {
             #[cfg(not(target_arch = "wasm32"))]
             data_dir: startup.data_dir,
             busy: None,
-            #[cfg(not(target_arch = "wasm32"))]
             link_form: None,
         };
         app.after_open();
@@ -256,9 +268,9 @@ impl MolvizApp {
     fn open_incoming(&mut self) {
         for item in self.inbox.take() {
             match item {
-                Incoming::Bytes { name, bytes } => {
-                    self.viewer
-                        .open(&name, Box::new(std::io::Cursor::new(bytes)));
+                Incoming::Bytes { name, key, bytes } => {
+                    self.busy = None;
+                    self.viewer.open_named_file(&name, &key, bytes);
                     self.after_open();
                 }
                 Incoming::Open(path) => {
@@ -276,6 +288,10 @@ impl MolvizApp {
                 }
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.viewer.finish_browser_open() {
+            self.after_open();
+        }
     }
 
     /// A file or project was opened: show its sections, or its files if no file is open.
@@ -283,7 +299,7 @@ impl MolvizApp {
         self.player.playing = false;
         self.series_choice = 0;
         self.uv_state = None;
-        self.panel_tab = if self.viewer.project().is_some() && self.viewer.name().is_none() {
+        self.panel_tab = if self.viewer.project().is_some() && self.viewer.opened_path().is_none() {
             PanelTab::Files
         } else {
             PanelTab::Sections
@@ -291,7 +307,7 @@ impl MolvizApp {
         if self.viewer.project().is_some() {
             self.side_panel = true;
             // Nothing to look at yet: the files to choose from.
-            self.drawer = self.viewer.name().is_none();
+            self.drawer = self.viewer.opened_path().is_none();
         }
     }
 
@@ -315,7 +331,6 @@ impl MolvizApp {
             ui.close();
             pick();
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if ui
             .button("Link…")
             .on_hover_text("A Nextcloud public link or a WebDAV folder")
@@ -324,43 +339,48 @@ impl MolvizApp {
             ui.close();
             self.link_form = Some(LinkForm::default());
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ui.separator();
-            self.recent_menu(ui);
-        }
+        ui.separator();
+        self.recent_menu(ui);
     }
 
     /// Connects to a remote folder in the background; the project arrives in the inbox.
-    #[cfg(not(target_arch = "wasm32"))]
     fn open_remote(&mut self, link: String, user: String, password: String) {
         if self.busy.is_some() {
             return;
         }
         self.busy = Some(format!(
             "Connecting to {}…",
-            molviz_app::remote::name_of(&link)
+            molviz_vfs::remote::name_of(&link)
         ));
         self.viewer.error = None;
-        let inbox = self.inbox.clone();
-        let data_dir = self.data_dir.clone();
-        std::thread::spawn(move || {
-            let item =
-                match molviz_app::remote::connect(&link, &user, &password, data_dir.as_deref()) {
-                    Ok(connected) => Incoming::Project {
-                        name: connected.name,
-                        key: connected.key,
-                        vfs: connected.vfs,
-                    },
-                    Err(message) => Incoming::Failed(message),
-                };
-            inbox.push(item);
-        });
+        #[cfg(target_arch = "wasm32")]
+        if let Some(connect) = &mut self.connect {
+            let remote = molviz_vfs::Remote::from_share_link(&link, &password)
+                .unwrap_or_else(|| molviz_vfs::Remote::folder(&link, &user, &password));
+            connect(link.trim(), &remote.url, &remote.user, &remote.password);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let inbox = self.inbox.clone();
+            let data_dir = self.data_dir.clone();
+            std::thread::spawn(move || {
+                let item =
+                    match molviz_app::remote::connect(&link, &user, &password, data_dir.as_deref())
+                    {
+                        Ok(connected) => Incoming::Project {
+                            name: connected.name,
+                            key: connected.key,
+                            vfs: connected.vfs,
+                        },
+                        Err(message) => Incoming::Failed(message),
+                    };
+                inbox.push(item);
+            });
+        }
     }
 
     /// The form for a link: a public link needs only a password if the share has one; another
     /// WebDAV folder may need a user name too.
-    #[cfg(not(target_arch = "wasm32"))]
     fn link_window(&mut self, ui: &egui::Ui) {
         let Some(form) = &mut self.link_form else {
             return;
@@ -418,7 +438,6 @@ impl MolvizApp {
     }
 
     /// Recent projects first, then files. A path opens directly; a URI needs the platform.
-    #[cfg(not(target_arch = "wasm32"))]
     fn recent_menu(&mut self, ui: &mut egui::Ui) {
         let entries: Vec<(bool, String)> = (self
             .viewer
@@ -451,7 +470,7 @@ impl MolvizApp {
             }
         }
         if let Some(entry) = chosen {
-            if molviz_app::remote::is_remote(&entry) {
+            if molviz_vfs::remote::is_remote(&entry) {
                 self.open_remote(entry, String::new(), String::new());
             } else if entry.contains("://") {
                 if let Some(reopen) = self.reopen.as_mut() {
@@ -961,7 +980,15 @@ impl MolvizApp {
         };
         let name = project.name.clone();
         let datasets = project.datasets.clone();
-        let can_export = project.can_export();
+        #[cfg(not(target_arch = "wasm32"))]
+        let export_button = project
+            .can_export()
+            .then_some("Save settings in the folder");
+        #[cfg(target_arch = "wasm32")]
+        let export_button = self
+            .download_settings
+            .as_ref()
+            .map(|_| "Download project.toml");
         let current = self.viewer.opened_path().map(str::to_owned);
         let mut chosen = None;
         let mut close = false;
@@ -972,9 +999,9 @@ impl MolvizApp {
                 close = ui.small_button("Close").clicked();
             });
         });
-        if can_export
+        if let Some(label) = export_button
             && ui
-                .button("Save settings in the folder")
+                .button(label)
                 .on_hover_text(".molviz/project.toml, which then comes first")
                 .clicked()
         {
@@ -1014,10 +1041,20 @@ impl MolvizApp {
                 }
             });
         if export {
-            self.viewer.error = match self.viewer.export_project_settings() {
-                Ok(_) => None,
-                Err(error) => Some(format!("could not save the settings: {error}")),
-            };
+            #[cfg(target_arch = "wasm32")]
+            if let Some(download) = &mut self.download_settings {
+                match project.settings_download() {
+                    Ok(text) => download(&text),
+                    Err(error) => self.viewer.error = Some(error),
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.viewer.error = match self.viewer.export_project_settings() {
+                    Ok(_) => None,
+                    Err(error) => Some(format!("could not save the settings: {error}")),
+                };
+            }
         }
         if close {
             self.viewer.close_project();
@@ -1840,7 +1877,6 @@ fn choice<T: PartialEq + Copy>(
 }
 
 /// The last part of a path or URI, decoded enough to read.
-#[cfg(not(target_arch = "wasm32"))]
 fn display_name(entry: &str) -> String {
     let last = entry
         .trim_end_matches(['/', '\\'])
@@ -2124,7 +2160,6 @@ impl MolvizApp {
         self.spectrum_window(ui);
         self.uv_window(ui);
         self.plot_window(ui);
-        #[cfg(not(target_arch = "wasm32"))]
         self.link_window(ui);
         self.atom_types_window(ui);
         if access == SectionsAccess::Drawer {

@@ -23,29 +23,7 @@ pub struct Connected {
     pub vfs: Box<dyn Vfs>,
 }
 
-/// Whether a recent project is remote, by its key.
-pub fn is_remote(key: &str) -> bool {
-    key.starts_with("https://") || key.starts_with("http://")
-}
-
-/// A short name for a link: the host and the start of the share token or the last folder.
-pub fn name_of(link: &str) -> String {
-    let rest = link.split_once("://").map_or(link, |(_, r)| r);
-    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-    let host = rest.split('/').next().unwrap_or(rest);
-    let last = rest
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|l| *l != host)
-        .unwrap_or("");
-    let last: String = last.chars().take(8).collect();
-    if last.is_empty() {
-        host.to_owned()
-    } else {
-        format!("{host} · {last}")
-    }
-}
+pub use molviz_vfs::remote::{is_remote, name_of};
 
 /// Connects to a Nextcloud public link, or to a WebDAV folder by its URL, finds the formats of
 /// its files and downloads the data files that are not too large. Without a connection, what

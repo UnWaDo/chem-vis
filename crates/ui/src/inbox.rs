@@ -9,7 +9,11 @@ pub enum Incoming {
     /// A file, or a folder or an archive as a project, of the local file system.
     Open(PathBuf),
     /// Contents of a file supplied by the browser picker.
-    Bytes { name: String, bytes: Vec<u8> },
+    Bytes {
+        name: String,
+        key: String,
+        bytes: Vec<u8>,
+    },
     /// A project in a source of the platform's own, as a folder that Android grants access to.
     Project {
         name: String,

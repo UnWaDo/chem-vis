@@ -2,12 +2,14 @@
 //! Nextcloud shares.
 
 mod archive;
+pub mod remote;
+pub use remote::Remote;
 #[cfg(not(target_arch = "wasm32"))]
 mod webdav;
 
 pub use archive::{ArchiveKind, TarSource, ZipSource, open_archive};
 #[cfg(not(target_arch = "wasm32"))]
-pub use webdav::{Remote, WebDav};
+pub use webdav::WebDav;
 
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -29,6 +31,17 @@ pub trait Vfs: Send + Sync {
     /// Every file, in all folders.
     fn list(&self) -> io::Result<Vec<Entry>>;
     fn open(&self, path: &str) -> io::Result<Box<dyn ReadSeek>>;
+
+    /// Browser-backed sources stage a dataset asynchronously before synchronous parsing.
+    #[cfg(target_arch = "wasm32")]
+    fn ready_to_open(&self, _path: &str) -> io::Result<bool> {
+        Ok(true)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn completed_open(&self) -> Option<io::Result<String>> {
+        None
+    }
 
     /// At least the first `length` bytes of a file, to tell its format; remote sources fetch
     /// only those.

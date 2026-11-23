@@ -18,7 +18,7 @@ use std::io::{self, Read, SeekFrom};
 use molviz_core::{CalcResult, Series};
 use molviz_vfs::ReadSeek;
 
-pub use dataset::open_with_neighbors;
+pub use dataset::{companion_candidates, open_with_neighbors};
 
 /// How many leading bytes format detection looks at.
 /// How much of a file tells its format.

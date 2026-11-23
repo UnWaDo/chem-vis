@@ -66,6 +66,9 @@ fn candidates<'a>(path: &str, neighbours: &'a [Entry], extensions: &[&str]) -> V
     let mut found: Vec<&Entry> = neighbours
         .iter()
         .filter(|entry| {
+            if entry.path == path {
+                return false;
+            }
             let lower = entry.path.to_lowercase();
             extensions.iter().any(|e| lower.ends_with(e))
         })
@@ -76,6 +79,38 @@ fn candidates<'a>(path: &str, neighbours: &'a [Entry], extensions: &[&str]) -> V
     });
     found.truncate(MAX_CANDIDATES);
     found
+}
+
+/// Files the synchronous reader may try, for sources that must fetch them in advance.
+pub fn companion_candidates<'a>(
+    path: &str,
+    format: Format,
+    neighbours: &'a [Entry],
+) -> Vec<(&'a Entry, Format)> {
+    let (topologies, series) = match format {
+        Format::Dcd => (
+            candidates(path, neighbours, &[".pdb", ".ent"]),
+            Format::OpenMmCsv,
+        ),
+        Format::LammpsDump => (data_candidates(path, neighbours), Format::LammpsLog),
+        Format::Pdb => (vec![], Format::OpenMmCsv),
+        Format::LammpsData => (vec![], Format::LammpsLog),
+        _ => return vec![],
+    };
+    let topology = if format == Format::Dcd {
+        Format::Pdb
+    } else {
+        Format::LammpsData
+    };
+    topologies
+        .into_iter()
+        .map(|e| (e, topology))
+        .chain(
+            series_candidates(path, neighbours, series)
+                .into_iter()
+                .map(|e| (e, series)),
+        )
+        .collect()
 }
 
 fn find_topology(
@@ -92,28 +127,34 @@ fn find_topology(
         })
 }
 
+fn data_candidates<'a>(path: &str, neighbours: &'a [Entry]) -> Vec<&'a Entry> {
+    let mut found = candidates(path, neighbours, &[".data", ".lmp", ".dat"]);
+    // Data files are often named data.*, with any extension.
+    let named: Vec<&Entry> = neighbours
+        .iter()
+        .filter(|e| e.path != path && stem(&e.path).starts_with("data"))
+        .filter(|e| !found.iter().any(|f| f.path == e.path))
+        .collect();
+    found.extend(named);
+    found
+}
+
 fn find_data(
     vfs: &dyn Vfs,
     path: &str,
     neighbours: &[Entry],
     atoms: usize,
 ) -> Option<lammps::DataFile> {
-    let mut found = candidates(path, neighbours, &[".data", ".lmp", ".dat"]);
-    // Data files are often named data.*, with any extension.
-    let named: Vec<&Entry> = neighbours
-        .iter()
-        .filter(|e| stem(&e.path).starts_with("data"))
-        .filter(|e| !found.iter().any(|f| f.path == e.path))
-        .collect();
-    found.extend(named);
-    found.into_iter().find_map(|entry| {
-        let mut file = vfs.open(&entry.path).ok()?;
-        if detect_file_format(file.as_mut()).ok()?? != Format::LammpsData {
-            return None;
-        }
-        let data = lammps::read_data(file).ok()?;
-        (data.topology.elements.len() == atoms).then_some(data)
-    })
+    data_candidates(path, neighbours)
+        .into_iter()
+        .find_map(|entry| {
+            let mut file = vfs.open(&entry.path).ok()?;
+            if detect_file_format(file.as_mut()).ok()?? != Format::LammpsData {
+                return None;
+            }
+            let data = lammps::read_data(file).ok()?;
+            (data.topology.elements.len() == atoms).then_some(data)
+        })
 }
 
 /// A dump has types, maybe elements and charges; the data file adds bonds and the types' masses.
@@ -142,7 +183,7 @@ fn complete_dump(dump: &mut Topology, data: Topology) {
     };
 }
 
-fn find_series(vfs: &dyn Vfs, path: &str, neighbours: &[Entry], wanted: Format) -> Vec<Series> {
+fn series_candidates<'a>(path: &str, neighbours: &'a [Entry], wanted: Format) -> Vec<&'a Entry> {
     let extensions: &[&str] = match wanted {
         Format::OpenMmCsv => &[".csv", ".txt", ".log"],
         _ => &["log.lammps", ".lammps", ".log"],
@@ -153,6 +194,10 @@ fn find_series(vfs: &dyn Vfs, path: &str, neighbours: &[Entry], wanted: Format) 
         found.sort_by_key(|e| !stem(&e.path).starts_with("log"));
     }
     found
+}
+
+fn find_series(vfs: &dyn Vfs, path: &str, neighbours: &[Entry], wanted: Format) -> Vec<Series> {
+    series_candidates(path, neighbours, wanted)
         .into_iter()
         .find_map(|entry| {
             let mut file = vfs.open(&entry.path).ok()?;
