@@ -119,6 +119,8 @@ struct Player {
 pub struct MolvizApp {
     viewer: Viewer,
     renderer: SceneRenderer,
+    #[cfg(not(target_arch = "wasm32"))]
+    github_icon: egui::TextureHandle,
     /// The renderer's texture as egui knows it, with the size it had when registered.
     texture: Option<(egui::TextureId, (u32, u32))>,
     pick_file: Option<Box<dyn FnMut()>>,
@@ -225,6 +227,19 @@ impl MolvizApp {
         let mut app = Self {
             viewer,
             renderer: SceneRenderer::new(&render_state.adapter, &render_state.device),
+            #[cfg(not(target_arch = "wasm32"))]
+            github_icon: {
+                let icon =
+                    eframe::icon_data::from_png_bytes(include_bytes!("../assets/github.png"))
+                        .map_err(|error| error.to_string())?;
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                context
+                    .egui_ctx
+                    .load_texture("GitHub", image, egui::TextureOptions::LINEAR)
+            },
             texture: None,
             pick_file: startup.pick_file,
             pick_folder: startup.pick_folder,
@@ -2142,7 +2157,15 @@ impl MolvizApp {
         if self.touch {
             egui::Panel::bottom("toolbar").show(ui, |ui| self.toolbar(ui, access));
         } else {
-            egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui, access));
+            egui::Panel::top("toolbar").show(ui, |ui| {
+                #[cfg(not(target_arch = "wasm32"))]
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    widgets::repository_link(ui, self.github_icon.id(), 30.0);
+                    ui.vertical(|ui| self.toolbar(ui, access));
+                });
+                #[cfg(target_arch = "wasm32")]
+                self.toolbar(ui, access);
+            });
         }
         if access == SectionsAccess::PanelToggle && self.side_panel {
             egui::Panel::left("sections")
@@ -2157,6 +2180,16 @@ impl MolvizApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.viewport(ui, frame));
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.touch {
+            egui::Area::new(egui::Id::unique("repository link"))
+                .anchor(Align2::RIGHT_TOP, vec2(-6.0, 4.0))
+                .constrain_to(ui.ctx().content_rect())
+                .movable(false)
+                .show(ui.ctx(), |ui| {
+                    widgets::repository_link(ui, self.github_icon.id(), 48.0)
+                });
+        }
         self.spectrum_window(ui);
         self.uv_window(ui);
         self.plot_window(ui);

@@ -6,6 +6,24 @@ use molviz_core::{FrameSetKind, Mode, Section};
 use crate::plots::{MARKER_COLOR, PLOT_COLOR};
 use crate::units::EnergyUnit;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn repository_link(ui: &mut egui::Ui, icon_id: egui::TextureId, size: f32) {
+    let icon = egui::Image::new((icon_id, vec2(20.0, 20.0)));
+    let button = egui::Button::image(icon)
+        .image_tint_follows_text_color(true)
+        .min_size(vec2(size, size));
+    if ui
+        .add(button)
+        .accessible_name("Molviz on GitHub")
+        .on_hover_text("Molviz on GitHub")
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        ui.ctx()
+            .open_url(egui::OpenUrl::new_tab("https://github.com/UnWaDo/chem-vis"));
+    }
+}
+
 /// A row of widgets centred in the width there is. egui places widgets as it goes, so the row is
 /// measured in one pass and centred in the next, and a change of width discards the pass.
 pub fn centered<R>(ui: &mut egui::Ui, salt: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -265,6 +283,36 @@ mod tests {
     use molviz_core::{FrameSet, Vibrations};
 
     use super::*;
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn repository_button_requests_the_project_url() {
+        let ctx = egui::Context::default();
+        let pos = pos2(20.0, 20.0);
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let draw = |ui: &mut egui::Ui| repository_link(ui, egui::TextureId::default(), 48.0);
+        ctx.run_ui(Default::default(), draw)
+            .drop_without_applying_deltas();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            draw,
+        );
+        assert!(output.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::OpenUrl(url) if url.url == "https://github.com/UnWaDo/chem-vis"
+        )));
+        output.drop_without_applying_deltas();
+    }
 
     #[test]
     fn mode_labels() {
