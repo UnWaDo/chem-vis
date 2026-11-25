@@ -28,7 +28,7 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
         Format::Dcd | Format::Xtc => {
             let atoms = topology.elements.len();
             if let Some(pdb) = companion(path, &neighbours, "Topology", notes, |e| {
-                has_suffix(e, &[".pdb", ".ent"])
+                eligible(e, Format::Pdb)
             }, |p| {
                 let parsed = pdb::open(vfs.open(p).ok()?).ok()?;
                 (parsed.topology.elements.len() == atoms).then_some(parsed.topology)
@@ -40,7 +40,7 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
             if topology.atom_ids.is_empty() {
                 notes.push("Topology from data file unavailable: dump has no atom IDs.".into());
             } else if let Some(data) = companion(path, &neighbours, "Topology", notes, |e| {
-                has_suffix(e, &[".data", ".lmp", ".dat"]) || basename(e).to_ascii_lowercase().starts_with("data")
+                eligible(e, Format::LammpsData)
             }, |p| {
                 let mut file = vfs.open(p).ok()?;
                 if detect_file_format(file.as_mut()).ok()?? != Format::LammpsData {
@@ -65,13 +65,8 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
         _ => None,
     };
     if let Some(wanted) = wanted {
-        let extensions: &[&str] = if wanted == Format::LammpsLog {
-            &["log.lammps", ".lammps", ".log"]
-        } else {
-            &[".csv", ".txt", ".log"]
-        };
         if let Some(series) = companion(path, &neighbours, "Time series", notes,
-            |e| has_suffix(e, extensions), |p| {
+            |e| eligible(e, wanted), |p| {
                 let mut file = vfs.open(p).ok()?;
                 if detect_file_format(file.as_mut()).ok()?? != wanted {
                     return None;
@@ -108,6 +103,35 @@ fn affinity(main: &str, candidate: &str) -> usize {
         .zip(candidate.split(separators))
         .take_while(|(a, b)| a == b)
         .count()
+}
+
+fn eligible(path: &str, format: Format) -> bool {
+    match format {
+        Format::Pdb => has_suffix(path, &[".pdb", ".ent"]),
+        Format::LammpsData => has_suffix(path, &[".data", ".lmp", ".dat"]) || basename(path).to_ascii_lowercase().starts_with("data"),
+        Format::LammpsLog => has_suffix(path, &["log.lammps", ".lammps", ".log"]),
+        Format::OpenMmCsv => has_suffix(path, &[".csv", ".txt", ".log"]),
+        _ => false,
+    }
+}
+
+/// Candidates a remote project must fetch before the synchronous companion reader runs.
+pub fn companion_candidates<'a>(path: &str, format: Format, neighbours: &'a [Entry]) -> Vec<(&'a Entry, Format)> {
+    let roles: &[Format] = match format {
+        Format::Dcd | Format::Xtc => &[Format::Pdb, Format::OpenMmCsv],
+        Format::LammpsDump => &[Format::LammpsData, Format::LammpsLog],
+        Format::Pdb => &[Format::OpenMmCsv],
+        Format::LammpsData => &[Format::LammpsLog],
+        _ => &[],
+    };
+    let own = stem(path);
+    let mut result = Vec::new();
+    for &role in roles {
+        let mut entries: Vec<_> = neighbours.iter().filter(|e| e.path != path && eligible(&e.path, role)).collect();
+        entries.sort_by_cached_key(|e| (std::cmp::Reverse(affinity(&own, &stem(&e.path))), &e.path));
+        result.extend(entries.into_iter().take(MAX_CANDIDATES).map(|e| (e, role)));
+    }
+    result
 }
 
 fn companion<T>(

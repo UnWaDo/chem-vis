@@ -25,59 +25,9 @@ const PARALLEL_REQUESTS: usize = 6;
 const PROPFIND_BODY: &[u8] = br#"<?xml version="1.0"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:getetag/></d:prop></d:propfind>"#;
 
-/// Where a WebDAV folder is and how to get in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Remote {
-    /// The URL of the folder, ending in `/`.
-    pub url: String,
-    pub user: String,
-    pub password: String,
-}
+use crate::Remote;
 
 impl Remote {
-    /// The WebDAV folder of a Nextcloud or ownCloud public link, as
-    /// `https://host/index.php/s/TOKEN` or `https://host/s/TOKEN`, with the password of the
-    /// share if it has one.
-    pub fn from_share_link(link: &str, password: &str) -> Option<Self> {
-        let link = link.trim();
-        let (scheme, rest) = link.split_once("://")?;
-        if scheme != "https" && scheme != "http" {
-            return None;
-        }
-        let rest = rest.split(['?', '#']).next()?;
-        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-        let at = parts.iter().position(|&p| p == "s")?;
-        let token = *parts.get(at + 1)?;
-        if token.is_empty() || !token.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return None;
-        }
-        let mut prefix: Vec<&str> = parts[..at].to_vec();
-        if prefix.last() == Some(&"index.php") {
-            prefix.pop();
-        }
-        let prefix: String = prefix.iter().map(|p| format!("/{p}")).collect();
-        Some(Self {
-            url: format!("{scheme}://{host}{prefix}/public.php/webdav/"),
-            user: token.to_owned(),
-            password: password.to_owned(),
-        })
-    }
-
-    /// A WebDAV folder by its URL, as `https://host/remote.php/dav/files/USER/`.
-    pub fn folder(url: &str, user: &str, password: &str) -> Self {
-        let url = url.trim();
-        Self {
-            url: if url.ends_with('/') {
-                url.to_owned()
-            } else {
-                format!("{url}/")
-            },
-            user: user.to_owned(),
-            password: password.to_owned(),
-        }
-    }
-
     /// The path part of the URL, as the server writes it in `href`s.
     fn root_path(&self) -> &str {
         let rest = self.url.split_once("://").map_or("", |(_, r)| r);

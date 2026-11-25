@@ -11,7 +11,9 @@ pub use scene::{
 
 /// Which graphics APIs to use on this platform. GL is the fallback for weak Android drivers.
 pub fn preferred_backends() -> wgpu::Backends {
-    if cfg!(windows) {
+    if cfg!(target_arch = "wasm32") {
+        wgpu::Backends::BROWSER_WEBGPU
+    } else if cfg!(windows) {
         // Vulkan drivers for Intel integrated GPUs have crashed here at device creation.
         wgpu::Backends::DX12
     } else {

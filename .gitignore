@@ -2,3 +2,5 @@
 /build
 *.apk
 *.keystore
+
+/dist/

@@ -8,5 +8,7 @@ license.workspace = true
 flate2 = "1"
 quick-xml = "0.42.0"
 tar = { version = "0.4", default-features = false }
-ureq = { version = "3", default-features = false, features = ["rustls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls"] }

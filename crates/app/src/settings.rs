@@ -91,11 +91,17 @@ pub struct Storage {
     dir: PathBuf,
 }
 
+#[cfg(target_arch = "wasm32")]
+fn browser_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
 impl Storage {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self { dir: dir.into() }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn read<T: DeserializeOwned + Default>(path: &Path) -> T {
         std::fs::read_to_string(path)
             .ok()
@@ -103,6 +109,7 @@ impl Storage {
             .unwrap_or_default()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         let text = toml::to_string(value).map_err(io::Error::other)?;
         if let Some(folder) = path.parent() {
@@ -112,6 +119,23 @@ impl Storage {
         let temporary = path.with_extension("toml.new");
         std::fs::write(&temporary, text)?;
         std::fs::rename(temporary, path)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn read<T: DeserializeOwned + Default>(path: &Path) -> T {
+        browser_storage()
+            .and_then(|s| s.get_item(&path.to_string_lossy()).ok().flatten())
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn write<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+        let text = toml::to_string(value).map_err(io::Error::other)?;
+        browser_storage()
+            .ok_or_else(|| io::Error::other("browser storage unavailable"))?
+            .set_item(&path.to_string_lossy(), &text)
+            .map_err(|_| io::Error::other("browser storage unavailable or full"))
     }
 
     fn project_file(&self, key: &str, name: &str) -> PathBuf {
