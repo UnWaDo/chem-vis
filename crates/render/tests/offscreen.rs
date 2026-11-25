@@ -383,3 +383,34 @@ fn resizing_replaces_the_target() {
     renderer.render(&gpu.device, &gpu.queue, &camera, (0, 0), &options);
     assert_eq!(renderer.texture().unwrap().width(), 1);
 }
+
+#[test]
+fn transparent_surfaces_blend_back_to_front_independently_of_submission_order() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = SceneRenderer::new(&gpu.adapter, &gpu.device);
+    let camera = camera(3.);
+    let triangle = |z, color| {
+        [[-1., -1., z], [1., -1., z], [0., 1., z]].map(|position| molviz_render::SurfaceVertex {
+            position,
+            normal: [0., 0., 1.],
+            sign: 1.,
+            color,
+        })
+    };
+    let near = triangle(0.4, [220, 20, 20, 128]);
+    let far = triangle(-0.4, [20, 20, 220, 128]);
+    let mut center = |vertices: &[molviz_render::SurfaceVertex]| {
+        renderer.set_surface(&gpu.device, vertices);
+        at(
+            &render(&gpu, &mut renderer, &camera),
+            SIZE.0 / 2,
+            SIZE.1 / 2,
+        )
+    };
+    let blended = center(&[near, far].concat());
+    assert_eq!(blended, center(&[far, near].concat()));
+    assert!(blended[0] > blended[2] && blended[2] > BACKGROUND[2]);
+    assert_eq!(center(&triangle(0.4, [220, 20, 20, 0]))[..3], BACKGROUND);
+    let opaque = triangle(0.4, [220, 20, 20, 255]);
+    assert_eq!(center(&[far, opaque].concat()), center(&opaque));
+}

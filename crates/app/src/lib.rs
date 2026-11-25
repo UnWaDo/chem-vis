@@ -4,6 +4,8 @@
 pub mod remote;
 pub mod settings;
 mod surface;
+mod volume;
+pub use volume::{VolumeOptions, SurfaceStyle, map_color};
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -171,7 +173,7 @@ pub enum Coloring {
 }
 
 struct Molecule {
-    volume: Option<Box<dyn molviz_core::VolumeSource>>,
+    volume: Option<volume::Fields>,
     name: String,
     topology: Topology,
     trajectory: Box<dyn TrajectorySource>,
@@ -265,11 +267,7 @@ pub struct Viewer {
     auto_rebond: bool,
     style: AtomStyle,
     molecule: Option<Molecule>,
-    volume_field: usize,
-    volume_level: f32,
-    volume_visible: bool,
-    surface_dirty: bool,
-    volume_grid: Option<molviz_core::Grid>,
+    volume_display: volume::Display,
     surface_bounds: Vec<[f32; 3]>,
     project: Option<Project>,
     storage: Option<Storage>,
@@ -304,11 +302,7 @@ impl Viewer {
             auto_rebond: false,
             style: AtomStyle::default(),
             molecule: None,
-            volume_field: 0,
-            volume_level: 0.03,
-            volume_visible: true,
-            surface_dirty: true,
-            volume_grid: None,
+            volume_display: Default::default(),
             surface_bounds: vec![],
             project: None,
             storage: None,
@@ -616,7 +610,7 @@ impl Viewer {
             let type_map = TypeMap::guess(&result.type_table);
             let charges = charge_sets(result.charges, &result.topology.charges);
             Ok(Molecule {
-                volume: result.volume,
+                volume: result.volume.map(|v| volume::Fields::new(name, v)),
                 name: name.to_owned(),
                 bonds_from_file: !result.topology.bonds.is_empty(),
                 topology: result.topology,
@@ -646,11 +640,7 @@ impl Viewer {
                 self.coloring = Coloring::Element;
                 self.measurements.clear();
                 self.selection.clear();
-                self.volume_field = molecule.volume.as_ref().map_or(0, |v| v.default_field());
-                self.volume_level = molecule.volume.as_ref().map_or(0.03, |v| v.default_level());
-                self.volume_grid = None;
-                self.volume_visible = true;
-                self.surface_dirty = true;
+                self.volume_display.reset(molecule.volume.as_ref());
                 self.molecule = Some(molecule);
                 self.error = None;
                 self.stale = Stale::Scene;
@@ -668,60 +658,98 @@ impl Viewer {
         self.molecule.as_ref().map_or(&[], |m| m.summary.as_slice())
     }
 
+    fn fields(&self) -> Option<&volume::Fields> {
+        self.molecule.as_ref()?.volume.as_ref()
+    }
     pub fn volume_fields(&self) -> &[String] {
-        self.molecule
-            .as_ref()
-            .and_then(|m| m.volume.as_ref())
-            .map_or(&[], |v| v.labels())
+        self.fields().map_or(&[], |v| v.labels.as_slice())
     }
-    pub fn volume_options(&self) -> (usize, f32, bool) {
-        (self.volume_field, self.volume_level, self.volume_visible)
+    pub fn is_cube_field(&self, index: usize) -> bool {
+        self.fields().is_some_and(|v| v.is_cube(index))
     }
-    pub fn set_volume_options(&mut self, field: usize, level: f32, visible: bool) {
-        if field >= self.volume_fields().len() || !level.is_finite() || level <= 0. {
-            return;
+    pub fn volume_options(&self) -> VolumeOptions {
+        self.volume_display.options
+    }
+    pub fn volume_range(&self) -> Option<[f32; 2]> {
+        self.volume_display.range
+    }
+    pub fn mapped_range(&self) -> Option<[f32; 2]> {
+        self.volume_display.mapped_range
+    }
+    pub fn outside_map(&self) -> usize {
+        self.volume_display.outside
+    }
+    pub fn set_volume_options(&mut self, options: VolumeOptions) {
+        self.volume_display.configure(options);
+    }
+    pub fn can_hold_surface(&self) -> bool {
+        self.volume_display.can_hold()
+    }
+    pub fn hold_surface(&mut self) {
+        if let Some(label) = self
+            .volume_fields()
+            .get(self.volume_options().field)
+            .cloned()
+        {
+            self.volume_display.hold(&label);
         }
-        if self.volume_options() != (field, level, visible) {
-            if self.volume_field != field {
-                self.volume_grid = None;
-            }
-            self.volume_field = field;
-            self.volume_level = level;
-            self.volume_visible = visible;
-            self.surface_dirty = true;
+    }
+    pub fn held_surfaces(&self) -> impl Iterator<Item = &str> {
+        self.volume_display.held_labels()
+    }
+    pub fn release_surface(&mut self, i: usize) {
+        self.volume_display.remove(i);
+    }
+    pub fn add_cube(&mut self, name: &str, mut file: Box<dyn ReadSeek>) -> Result<(), String> {
+        let fields = self
+            .molecule
+            .as_mut()
+            .and_then(|m| m.volume.as_mut())
+            .ok_or("Open a volume before adding a Cube file")?;
+        if molviz_io::detect_file_format(file.as_mut()).map_err(|e| e.to_string())?
+            != Some(molviz_io::Format::Cube)
+        {
+            return Err(format!("{name}: expected a Gaussian Cube grid"));
         }
+        let data = molviz_io::open(file).map_err(|e| format!("{name}: {e}"))?;
+        let first = fields.add(name, data.volume.ok_or("Missing grid in Cube file")?);
+        let mut options = self.volume_display.options;
+        options.map = Some(first);
+        self.volume_display.configure(options);
+        Ok(())
     }
     fn sync_surface(&mut self, renderer: &mut SceneRenderer, device: &wgpu::Device) {
-        if !self.surface_dirty {
+        if !self.volume_display.dirty {
             return;
         }
-        self.surface_dirty = false;
+        self.volume_display.dirty = false;
         self.surface_bounds.clear();
-        let mesh = (|| {
-            if let (true, Some(source)) = (
-                self.volume_visible,
-                self.molecule.as_ref().and_then(|m| m.volume.as_ref()),
-            ) {
-                if let Some(grid) = &self.volume_grid {
-                    return surface::mesh(grid, self.volume_level);
+        let ok = if let Some(fields) = self.molecule.as_ref().and_then(|m| m.volume.as_ref()) {
+            match self.volume_display.update(fields) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.error = Some(e);
+                    false
                 }
-                let grid = source.grid(self.volume_field)?;
-                let result = surface::mesh(&grid, self.volume_level);
-                if let std::borrow::Cow::Owned(grid) = grid {
-                    self.volume_grid = Some(grid);
-                }
-                return result;
             }
-            Ok(vec![])
-        })()
-        .unwrap_or_else(|e| {
-            self.error = Some(e);
-            Vec::new()
-        });
+        } else {
+            false
+        };
+        let max_vertices = (device.limits().max_buffer_size
+            / std::mem::size_of::<molviz_render::SurfaceVertex>() as u64)
+            .min(u32::MAX as u64) as usize;
+        let mesh = match self.volume_display.vertices(ok, max_vertices) {
+            Ok(mesh) => mesh,
+            Err(error) => {
+                self.error = Some(error);
+                renderer.set_surface(device, &[]);
+                return;
+            }
+        };
         if !mesh.is_empty() {
             let mut min = Vec3::splat(f32::INFINITY);
             let mut max = Vec3::splat(f32::NEG_INFINITY);
-            for v in &mesh {
+            for v in mesh.iter() {
                 let p = Vec3::from(v.position);
                 min = min.min(p);
                 max = max.max(p);
@@ -1289,7 +1317,7 @@ impl Viewer {
         queue: &wgpu::Queue,
         aspect: f32,
     ) {
-        let surface_changed = self.surface_dirty;
+        let surface_changed = self.volume_display.dirty;
         self.sync_surface(renderer, device);
         self.update_camera(aspect);
         let new_scene = self.stale == Stale::Scene;

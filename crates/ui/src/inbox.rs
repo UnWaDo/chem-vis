@@ -6,6 +6,11 @@ use molviz_vfs::Vfs;
 
 /// Something for the app to open, from a picker, another app or the system.
 pub enum Incoming {
+    Cube {
+        generation: u32,
+        name: String,
+        file: Box<dyn molviz_vfs::ReadSeek>,
+    },
     /// A file, or a folder or an archive as a project, of the local file system.
     Open(PathBuf),
     /// Contents of a file supplied by the browser picker.

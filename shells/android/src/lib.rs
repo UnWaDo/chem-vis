@@ -42,6 +42,13 @@ fn android_main(app: AndroidApp) {
         pick_file: Some(Box::new(move || {
             report(activity.call(c"pickFile", c"()V", &[]));
         })),
+        pick_cube: Some(Box::new(move |generation| {
+            report(activity.call(
+                c"pickCube",
+                c"(Ljava/lang/String;)V",
+                &[&generation.to_string()],
+            ));
+        })),
         pick_folder: Some(Box::new(move || {
             report(activity.call(c"pickFolder", c"()V", &[]));
         })),
@@ -264,6 +271,26 @@ extern "system" fn Java_dev_molviz_app_MainActivity_onFileReady(
     // SAFETY: called by the JVM with a valid env and string.
     let path = unsafe { rust_string(env, path) };
     INBOX.push(Incoming::Open(path.into()));
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_molviz_app_MainActivity_onCubeReady(
+    env: *mut JNIEnv,
+    _class: jclass,
+    path: jstring,
+    name: jstring,
+    generation: jint,
+) {
+    // Both strings belong to the current JNI callback. Retain the opened descriptor.
+    let (path, name) = unsafe { (rust_string(env, path), rust_string(env, name)) };
+    INBOX.push(match File::open(path) {
+        Ok(file) => Incoming::Cube {
+            generation: generation as u32,
+            name,
+            file: Box::new(file),
+        },
+        Err(e) => Incoming::Failed(format!("{name}: {e}")),
+    });
 }
 
 #[unsafe(no_mangle)]

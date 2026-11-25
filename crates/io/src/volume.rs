@@ -92,6 +92,9 @@ struct Cube {
     grids: Vec<Grid>,
 }
 impl VolumeSource for Cube {
+    fn is_cube(&self) -> bool {
+        true
+    }
     fn labels(&self) -> &[String] {
         &self.labels
     }

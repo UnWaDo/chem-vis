@@ -19,6 +19,9 @@ impl Grid {
     }
 }
 pub trait VolumeSource: Send {
+    fn is_cube(&self) -> bool {
+        false
+    }
     fn labels(&self) -> &[String];
     fn default_field(&self) -> usize {
         0

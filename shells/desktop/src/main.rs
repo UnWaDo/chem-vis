@@ -5,11 +5,34 @@ use molviz_ui::{Inbox, Incoming, MolvizApp, Startup};
 fn main() -> eframe::Result {
     let inbox = Inbox::default();
     let (file, folder) = (inbox.clone(), inbox.clone());
+    let cubes = inbox.clone();
     let mut startup = Startup {
         path: std::env::args_os().nth(1).map(Into::into),
         pick_file: Some(Box::new(move || {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
                 file.push(Incoming::Open(path));
+            }
+        })),
+        pick_cube: Some(Box::new(move |generation| {
+            if let Some(paths) = rfd::FileDialog::new()
+                .add_filter("Gaussian Cube", &["cub", "cube"])
+                .pick_files()
+            {
+                for path in paths {
+                    let name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    cubes.push(match std::fs::File::open(&path) {
+                        Ok(file) => Incoming::Cube {
+                            generation,
+                            name,
+                            file: Box::new(file),
+                        },
+                        Err(e) => Incoming::Failed(format!("{name}: {e}")),
+                    });
+                }
             }
         })),
         pick_folder: Some(Box::new(move || {

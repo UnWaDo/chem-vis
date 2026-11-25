@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use wgpu::util::{BufferInitDescriptor, DeviceExt};
 
 use crate::OrbitCamera;
@@ -164,8 +164,45 @@ pub struct SurfaceVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub sign: f32,
+    pub color: [u8; 4],
+}
+struct SurfaceBuffers {
+    vertices: wgpu::Buffer,
+    opaque: u32,
+    transparent: Option<TransparentTriangles>,
+}
+
+struct TransparentTriangles {
+    centres: Vec<Vec3>,
+    order: Vec<u32>,
+    indices: wgpu::Buffer,
+    direction: Option<Vec3>,
+}
+impl TransparentTriangles {
+    fn sort(&mut self, queue: &wgpu::Queue, direction: Vec3, first: u32) {
+        if self.direction == Some(direction) {
+            return;
+        }
+        self.direction = Some(direction);
+        let depths: Vec<_> = self.centres.iter().map(|c| c.dot(direction)).collect();
+        self.order.sort_unstable_by(|&a, &b| {
+            depths[a as usize]
+                .total_cmp(&depths[b as usize])
+                .then(a.cmp(&b))
+        });
+        let indices: Vec<u32> = self
+            .order
+            .iter()
+            .flat_map(|&i| {
+                let v = first + 3 * i;
+                [v, v + 1, v + 2]
+            })
+            .collect();
+        queue.write_buffer(&self.indices, 0, bytemuck::cast_slice(&indices));
+    }
 }
 struct Pipelines {
+    transparent_surface: wgpu::RenderPipeline,
     surface: wgpu::RenderPipeline,
     spheres: wgpu::RenderPipeline,
     vibrating_spheres: wgpu::RenderPipeline,
@@ -175,7 +212,7 @@ struct Pipelines {
 }
 
 pub struct SceneRenderer {
-    surface: Option<(wgpu::Buffer, u32)>,
+    surface: Option<SurfaceBuffers>,
     pipelines: Pipelines,
     arrow_mesh: wgpu::Buffer,
     arrow_mesh_vertices: u32,
@@ -248,7 +285,7 @@ impl SceneRenderer {
                     },
                     depth_stencil: Some(wgpu::DepthStencilState {
                         format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(true),
+                        depth_write_enabled: Some(label != "transparent isosurface"),
                         depth_compare: Some(wgpu::CompareFunction::Less),
                         stencil: Default::default(),
                         bias: Default::default(),
@@ -256,7 +293,8 @@ impl SceneRenderer {
                     multisample: wgpu::MultisampleState {
                         count: sample_count,
                         mask: !0,
-                        alpha_to_coverage_enabled: sample_count > 1,
+                        alpha_to_coverage_enabled: sample_count > 1
+                            && label != "transparent isosurface",
                     },
                     fragment: Some(wgpu::FragmentState {
                         module: &shader,
@@ -264,7 +302,8 @@ impl SceneRenderer {
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: TARGET_FORMAT,
-                            blend: None,
+                            blend: (label == "transparent isosurface")
+                                .then_some(wgpu::BlendState::ALPHA_BLENDING),
                             // Alpha only carries coverage; the texture itself stays opaque.
                             write_mask: wgpu::ColorWrites::COLOR,
                         })],
@@ -290,18 +329,22 @@ impl SceneRenderer {
         let bond_radii = instance_layout(size_of::<f32>(), &BOND_RADIUS_ATTRIBUTES);
         // Drawing the back of the box keeps bonds visible with the camera inside it.
         let bond_cull = Some(wgpu::Face::Front);
-        let pipelines = Pipelines {
-            surface: pipeline(
-                "isosurface",
+        let surface_pipeline = |label| {
+            pipeline(
+                label,
                 "vs_surface",
                 "fs_surface",
                 &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<SurfaceVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32],
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32,3=>Unorm8x4],
                 })],
                 None,
-            ),
+            )
+        };
+        let pipelines = Pipelines {
+            surface: surface_pipeline("isosurface"),
+            transparent_surface: surface_pipeline("transparent isosurface"),
             spheres: pipeline(
                 "spheres",
                 "vs_sphere",
@@ -366,15 +409,52 @@ impl SceneRenderer {
     }
 
     pub fn set_surface(&mut self, device: &wgpu::Device, vertices: &[SurfaceVertex]) {
-        self.surface = (!vertices.is_empty()).then(|| {
-            (
-                device.create_buffer_init(&BufferInitDescriptor {
-                    label: Some("volume isosurface"),
-                    contents: bytemuck::cast_slice(vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                }),
-                vertices.len() as u32,
-            )
+        self.surface = None;
+        let opaque = vertices.iter().filter(|v| v.color[3] == 255).count() as u32;
+        let ordered = if opaque as usize == vertices.len()
+            || vertices.iter().all(|v| matches!(v.color[3], 1..=254))
+        {
+            std::borrow::Cow::Borrowed(vertices)
+        } else {
+            let mut ordered = Vec::with_capacity(vertices.len());
+            ordered.extend(vertices.iter().filter(|v| v.color[3] == 255).copied());
+            ordered.extend(
+                vertices
+                    .iter()
+                    .filter(|v| matches!(v.color[3], 1..=254))
+                    .copied(),
+            );
+            std::borrow::Cow::Owned(ordered)
+        };
+        if ordered.is_empty() {
+            return;
+        }
+        let centres: Vec<_> = ordered[opaque as usize..]
+            .chunks_exact(3)
+            .map(|t| {
+                (Vec3::from(t[0].position) + Vec3::from(t[1].position) + Vec3::from(t[2].position))
+                    / 3.
+            })
+            .collect();
+        let transparent = (!centres.is_empty()).then(|| TransparentTriangles {
+            indices: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("transparent surface indices"),
+                size: centres.len() as u64 * 12,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            order: (0..centres.len() as u32).collect(),
+            centres,
+            direction: None,
+        });
+        self.surface = Some(SurfaceBuffers {
+            vertices: device.create_buffer_init(&BufferInitDescriptor {
+                label: Some("volume isosurfaces"),
+                contents: bytemuck::cast_slice(&ordered),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            opaque,
+            transparent,
         });
     }
     /// Replaces the scene.
@@ -538,6 +618,11 @@ impl SceneRenderer {
             }),
         );
 
+        if let Some(surface) = &mut self.surface
+            && let Some(transparent) = &mut surface.transparent
+        {
+            transparent.sort(queue, camera.view().row(2).truncate(), surface.opaque);
+        }
         let mut encoder = device.create_command_encoder(&Default::default());
         {
             let (view, resolve_target) = match &target.multisampled_view {
@@ -571,11 +656,11 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if let Some((buffer, count)) = &self.surface {
+            if let Some(surface) = &self.surface {
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&self.pipelines.surface);
-                pass.set_vertex_buffer(0, buffer.slice(..));
-                pass.draw(0..*count, 0..1);
+                pass.set_vertex_buffer(0, surface.vertices.slice(..));
+                pass.draw(0..surface.opaque, 0..1);
             }
             if let Some(scene) = &self.scene {
                 let pipelines = &self.pipelines;
@@ -614,6 +699,15 @@ impl SceneRenderer {
                     pass.set_vertex_buffer(1, vibration.arrows.slice(..));
                     pass.draw(0..self.arrow_mesh_vertices, 0..vibration.arrow_count);
                 }
+            }
+            if let Some(surface) = &self.surface
+                && let Some(transparent) = &surface.transparent
+            {
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.pipelines.transparent_surface);
+                pass.set_vertex_buffer(0, surface.vertices.slice(..));
+                pass.set_index_buffer(transparent.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..transparent.order.len() as u32 * 3, 0, 0..1);
             }
         }
         queue.submit([encoder.finish()]);

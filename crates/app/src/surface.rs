@@ -67,6 +67,7 @@ pub fn mesh(grid: &Grid, level: f32) -> Result<Vec<SurfaceVertex>, String> {
                                 .normalize_or_zero()
                                 .to_array(),
                             sign,
+                            color: [255; 4],
                         }
                     };
                     for tet in TETS {

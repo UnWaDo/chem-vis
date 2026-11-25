@@ -1,4 +1,4 @@
-import init, {start, BrowserProject, open_file, open_error} from "./molviz_web.js";
+import init, {start, BrowserProject, add_cube, open_file, open_error} from "./molviz_web.js";
 import {listRemote, readRemote} from "./webdav.js";
 
 let database;
@@ -205,7 +205,15 @@ async function main() {
   const picker = document.querySelector("#picker");
   const folder = document.querySelector("#folder");
   await init();
-  await start(canvas, picker, folder, openRecent, openLink,
+  const cubes=document.querySelector("#cubes");
+  let cubeGeneration=0;
+  cubes.onchange=async()=>{
+    const files=Array.from(cubes.files), generation=cubeGeneration;
+    cubes.value="";
+    try{ for(const f of files) add_cube(generation,f.name,new Uint8Array(await f.arrayBuffer())); }
+    catch(error){open_error(String(error));}
+  };
+  await start(canvas, picker, folder, generation=>{cubeGeneration=generation;cubes.click();}, openRecent, openLink,
     text => {
       const anchor = document.createElement("a");
       anchor.href = URL.createObjectURL(new Blob([text], {type:"application/toml"}));

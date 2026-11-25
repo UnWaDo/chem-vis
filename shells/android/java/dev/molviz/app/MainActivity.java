@@ -32,6 +32,8 @@ public class MainActivity extends NativeActivity {
 
     private static final int PICK_FILE = 1;
     private static final int PICK_FOLDER = 2;
+    private static final int PICK_CUBE = 3;
+    private int cubeGeneration;
     /** A larger tree is listed in part, so that the app stays usable. */
     private static final int MAX_FILES = 20000;
     private static final int MAX_DEPTH = 12;
@@ -39,6 +41,7 @@ public class MainActivity extends NativeActivity {
     private static native void onInsets(int left, int top, int right, int bottom);
 
     private static native void onFileReady(String path);
+    private static native void onCubeReady(String path, String name, int generation);
 
     private static native void onClipboard(String text);
 
@@ -93,13 +96,20 @@ public class MainActivity extends NativeActivity {
     }
 
     /** Called from Rust for the Open button. */
-    public void pickFile() {
+    public void pickFile() { pickDocument(PICK_FILE); }
+
+    public void pickCube(String generation) {
+        cubeGeneration = Integer.parseUnsignedInt(generation);
+        pickDocument(PICK_CUBE);
+    }
+
+    private void pickDocument(int request) {
         runOnUiThread(() -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("*/*");
             try {
-                startActivityForResult(intent, PICK_FILE);
+                startActivityForResult(intent, request);
             } catch (Exception e) {
                 onFileFailed("No file picker: " + e.getMessage());
             }
@@ -141,6 +151,8 @@ public class MainActivity extends NativeActivity {
         }
         if (request == PICK_FILE) {
             copyAndOpen(data.getData());
+        } else if (request == PICK_CUBE) {
+            copyDocument(data.getData(), true, cubeGeneration);
         } else if (request == PICK_FOLDER) {
             Uri tree = data.getData();
             try {
@@ -233,19 +245,21 @@ public class MainActivity extends NativeActivity {
      * Copies the file to the cache first: a URI from another app may stop working once that app is
      * done with it, and the parsers want to seek.
      */
-    private void copyAndOpen(Uri uri) {
+    private void copyAndOpen(Uri uri) { copyDocument(uri, false, 0); }
+
+    private void copyDocument(Uri uri, boolean cube, int generation) {
         String name = displayName(uri);
         new Thread(() -> {
-            File folder = new File(getCacheDir(), "opened");
+            File folder = new File(getCacheDir(), cube ? "overlays" : "opened");
             try {
                 folder.mkdirs();
                 File[] old = folder.listFiles();
-                if (old != null) {
+                if (!cube && old != null) {
                     for (File file : old) {
                         file.delete();
                     }
                 }
-                File target = new File(folder, name);
+                File target = cube ? File.createTempFile("grid-", ".cub", folder) : new File(folder, name);
                 try (InputStream in = getContentResolver().openInputStream(uri);
                      OutputStream out = new FileOutputStream(target)) {
                     if (in == null) {
@@ -256,7 +270,12 @@ public class MainActivity extends NativeActivity {
                         out.write(buffer, 0, read);
                     }
                 }
-                onFileReady(target.getPath());
+                if (cube) {
+                    try { onCubeReady(target.getPath(), name, generation); }
+                    finally { target.delete(); }
+                } else {
+                    onFileReady(target.getPath());
+                }
             } catch (Exception e) {
                 onFileFailed(name + ": " + e.getMessage());
             }

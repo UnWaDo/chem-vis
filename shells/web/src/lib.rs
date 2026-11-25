@@ -20,12 +20,18 @@ pub async fn start(
     canvas: HtmlCanvasElement,
     picker: HtmlInputElement,
     folder: HtmlInputElement,
+    pick_cube: Function,
     reopen: Function,
     connect: Function,
     download: Function,
 ) -> Result<(), JsValue> {
     let startup = Startup {
         pick_file: Some(Box::new(move || picker.click())),
+        pick_cube: Some(Box::new(move |generation| {
+            if let Err(err) = pick_cube.call1(&JsValue::UNDEFINED, &JsValue::from(generation)) {
+                report(err);
+            }
+        })),
         pick_folder: Some(Box::new(move || folder.click())),
         data_dir: Some("molviz".into()),
         reopen: Some(Box::new(move |key| {
@@ -76,6 +82,16 @@ pub async fn start(
         .await
 }
 
+#[wasm_bindgen]
+pub fn add_cube(generation: u32, name: String, bytes: Vec<u8>) {
+    INBOX.with(|inbox| {
+        inbox.push(Incoming::Cube {
+            generation,
+            name,
+            file: Box::new(Cursor::new(bytes)),
+        })
+    });
+}
 #[wasm_bindgen]
 pub fn open_file(name: String, key: String, bytes: Vec<u8>) {
     let item = match ArchiveKind::from_name(&name) {

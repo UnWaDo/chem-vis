@@ -64,6 +64,7 @@ pub struct Startup {
     /// Shows a file picker, on platforms that have one. What is picked arrives in `inbox`, at
     /// once or later.
     pub pick_file: Option<Box<dyn FnMut()>>,
+    pub pick_cube: Option<Box<dyn FnMut(u32)>>,
     /// Shows a folder picker, for a project; what is picked arrives in `inbox`.
     pub pick_folder: Option<Box<dyn FnMut()>>,
     /// Opens again a recent project of the platform's own sources, by its URI.
@@ -129,6 +130,8 @@ pub struct MolvizApp {
     /// The renderer's texture as egui knows it, with the size it had when registered.
     texture: Option<(egui::TextureId, (u32, u32))>,
     pick_file: Option<Box<dyn FnMut()>>,
+    pick_cube: Option<Box<dyn FnMut(u32)>>,
+    document_generation: u32,
     pick_folder: Option<Box<dyn FnMut()>>,
     reopen: Option<Reopen>,
     #[cfg(target_arch = "wasm32")]
@@ -253,6 +256,8 @@ impl MolvizApp {
             },
             texture: None,
             pick_file: startup.pick_file,
+            pick_cube: startup.pick_cube,
+            document_generation: 0,
             pick_folder: startup.pick_folder,
             reopen: startup.reopen,
             #[cfg(target_arch = "wasm32")]
@@ -298,6 +303,18 @@ impl MolvizApp {
     fn open_incoming(&mut self) {
         for item in self.inbox.take() {
             match item {
+                Incoming::Cube {
+                    generation,
+                    name,
+                    file,
+                } => {
+                    if generation == self.document_generation {
+                        match self.viewer.add_cube(&name, file) {
+                            Ok(()) => self.viewer.error = None,
+                            Err(e) => self.viewer.error = Some(e),
+                        }
+                    }
+                }
                 Incoming::Bytes { name, key, bytes } => {
                     self.busy = None;
                     self.viewer.open_named_file(&name, &key, bytes);
@@ -331,6 +348,7 @@ impl MolvizApp {
 
     /// A file or project was opened: show its sections, or its files if no file is open.
     fn after_open(&mut self) {
+        self.document_generation = self.document_generation.wrapping_add(1);
         self.player.playing = false;
         self.series_choice = 0;
         self.uv_state = None;
@@ -1033,43 +1051,199 @@ impl MolvizApp {
             PanelTab::Files => self.file_list(ui),
             PanelTab::Sections => self.section_list(ui),
             PanelTab::Summary => self.summary_list(ui),
-            PanelTab::Volume => self.volume_panel(ui),
+            PanelTab::Volume => {
+                egui::ScrollArea::vertical()
+                    .id_salt("volume options")
+                    .show(ui, |ui| self.volume_panel(ui))
+                    .inner
+            }
         }
     }
 
     fn volume_panel(&mut self, ui: &mut egui::Ui) -> Picked {
-        let (mut field, mut level, mut visible) = self.viewer.volume_options();
+        let mut options = self.viewer.volume_options();
         let labels = self.viewer.volume_fields();
         if labels.is_empty() {
             return Picked::Nothing;
         }
+        ui.label("Surface field");
         if labels.len() > 1 {
             egui::ComboBox::from_id_salt("volume field")
-                .selected_text(&labels[field])
+                .width(ui.available_width().min(340.))
+                .selected_text(&labels[options.field])
                 .show_ui(ui, |ui| {
                     for (i, label) in labels.iter().enumerate() {
-                        ui.selectable_value(&mut field, i, label);
+                        ui.selectable_value(&mut options.field, i, label);
                     }
                 });
         } else {
-            ui.label(&labels[field]);
+            ui.label(&labels[0]);
         }
-        ui.checkbox(&mut visible, "Show isosurface");
+        let same_field = options.field == self.viewer.volume_options().field;
+        ui.checkbox(&mut options.visible, "Show isosurface");
         ui.horizontal(|ui| {
             ui.label("Isovalue");
-            let speed = (level as f64 * 0.02).max(1e-8);
+            let speed = (options.level as f64 * 0.02).max(1e-12);
             ui.add(
-                egui::DragValue::new(&mut level)
+                egui::DragValue::new(&mut options.level)
                     .speed(speed)
-                    .range(1e-10..=1e8),
+                    .range(1e-14..=f32::MAX as f64),
             );
         });
-        ui.weak("Blue  +     Orange  -");
-        self.viewer.set_volume_options(field, level, visible);
+        if same_field && let Some([min, max]) = self.viewer.volume_range() {
+            ui.weak(format!("Grid range   {min:.3e} to {max:.3e}"));
+            let peak = min.abs().max(max.abs());
+            if peak > 0. {
+                let mut percent = 100. * options.level / peak;
+                let response = ui.add(
+                    egui::Slider::new(&mut percent, 0.001..=100.)
+                        .logarithmic(true)
+                        .suffix("%")
+                        .text("of peak"),
+                );
+                if response.changed() {
+                    options.level = (peak * (percent / 100.)).max(1e-14);
+                }
+                if options.level > peak {
+                    ui.weak("Isovalue exceeds the sampled field.");
+                }
+            }
+        }
+        ui.collapsing("Appearance", |ui| {
+            if options.map.is_none() {
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(&mut options.style.positive);
+                    ui.label("Positive");
+                    ui.color_edit_button_srgb(&mut options.style.negative);
+                    ui.label("Negative");
+                });
+            }
+            ui.add(egui::Slider::new(&mut options.style.opacity, 0.0..=1.).text("Opacity"));
+        });
+        let maps: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != options.field && self.viewer.is_cube_field(*i))
+            .collect();
+        ui.separator();
+        if !maps.is_empty() {
+            ui.label("Color by");
+            let selected = options
+                .map
+                .and_then(|i| labels.get(i))
+                .map_or("Surface sign", String::as_str);
+            egui::ComboBox::from_id_salt("map field")
+                .width(ui.available_width().min(340.))
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut options.map, None, "Surface sign");
+                    for (i, label) in maps {
+                        ui.selectable_value(&mut options.map, Some(i), label);
+                    }
+                });
+        }
+        if let Some(pick) = &mut self.pick_cube
+            && ui
+                .button("Add Cube…")
+                .on_hover_text("Load another field in the same molecular coordinate system")
+                .clicked()
+        {
+            pick(self.document_generation);
+        }
+        if options.map.is_some() && same_field && options.map == self.viewer.volume_options().map {
+            if let Some(limits) = options.map_limits.or(self.viewer.mapped_range()) {
+                let [lo, hi] = [limits[0].min(0.), limits[1].max(0.)];
+                let (rect, _) = ui
+                    .allocate_exact_size(vec2(ui.available_width().min(300.), 9.), Sense::hover());
+                for i in 0..64 {
+                    let t = i as f32 / 63.;
+                    let v = lo + (hi - lo) * t;
+                    let [r, g, b] = molviz_app::map_color(v, [lo, hi]);
+                    let x = rect.left() + rect.width() * i as f32 / 64.;
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            pos2(x, rect.top()),
+                            vec2(rect.width() / 64. + 0.5, rect.height()),
+                        ),
+                        0.,
+                        Color32::from_rgb(r, g, b),
+                    );
+                }
+                ui.label(format!("Color scale   {lo:.3e} to {hi:.3e}"));
+                ui.collapsing("Scale limits", |ui| {
+                    let mut auto = options.map_limits.is_none();
+                    ui.checkbox(&mut auto, "Fit to surface values");
+                    if auto {
+                        options.map_limits = None;
+                    } else {
+                        let mut limits = options.map_limits.unwrap_or([lo, hi]);
+                        let speed = ((hi - lo) as f64 * 0.005).max(1e-10);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Min");
+                            ui.add(
+                                egui::DragValue::new(&mut limits[0])
+                                    .range(f32::MIN..=0.)
+                                    .speed(speed),
+                            );
+                            ui.label("Max");
+                            ui.add(
+                                egui::DragValue::new(&mut limits[1])
+                                    .range(0.0..=f32::MAX)
+                                    .speed(speed),
+                            );
+                        });
+                        if limits[0] < limits[1] {
+                            options.map_limits = Some(limits);
+                        }
+                    }
+                });
+            }
+            if self.viewer.outside_map() > 0 {
+                ui.weak("Gray areas are outside the color grid.");
+            }
+        }
+        let changed = options != self.viewer.volume_options();
+        self.viewer.set_volume_options(options);
+        if changed {
+            ui.ctx().request_repaint();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                self.viewer.can_hold_surface(),
+                egui::Button::new("Hold surface"),
+            )
+            .on_hover_text("Keep this surface and its appearance while viewing another field")
+            .clicked()
+        {
+            self.viewer.hold_surface();
+        }
+        let mut remove = None;
+        for (i, label) in self.viewer.held_surfaces().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Release").clicked() {
+                    remove = Some(i);
+                }
+                ui.label(label);
+            });
+        }
+        if let Some(i) = remove {
+            self.viewer.release_surface(i);
+        }
         Picked::Nothing
     }
     fn load_source(&mut self, first: u64, target: u64) -> bool {
-        if let Some(page) = self.viewer.source_lines(first, source::PAGE_LINES) {
+        let page = self
+            .viewer
+            .source_lines(first, source::PAGE_LINES)
+            .and_then(|page| {
+                if !page.eof && target.saturating_sub(first) >= page.text.lines().count() as u64 {
+                    self.viewer.source_lines(target, source::PAGE_LINES)
+                } else {
+                    Some(page)
+                }
+            });
+        if let Some(page) = page {
             self.source.set_page(page, target);
             true
         } else {
@@ -2308,8 +2482,18 @@ impl MolvizApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 if self.source.visible {
-                    if let Some(first) = self.source.show(ui) {
-                        self.load_source(first, first);
+                    if let Some(line) = self
+                        .source
+                        .scan_page(|start, count| self.viewer.source_lines(start, count))
+                    {
+                        let (first, target) = source::SourceView::target_page(line);
+                        self.load_source(first, target);
+                    }
+                    if let Some((first, target)) = self.source.show(ui) {
+                        self.load_source(first, target);
+                    }
+                    if self.source.searching() {
+                        ui.ctx().request_repaint();
                     }
                 } else {
                     self.viewport(ui, frame);
