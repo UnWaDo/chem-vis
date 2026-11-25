@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use glam::{Mat3, Vec3};
 use molviz_core::{Grid, VolumeSource};
 use molviz_render::SurfaceVertex;
-use crate::surface;
+use crate::{MapStyle, SurfaceValues, surface};
 
 pub(crate) struct Fields {
     sources: Vec<Box<dyn VolumeSource>>,
@@ -67,7 +67,7 @@ pub struct VolumeOptions {
     pub visible: bool,
     pub style: SurfaceStyle,
     pub map: Option<usize>,
-    pub map_limits: Option<[f32; 2]>,
+    pub map_style: MapStyle,
 }
 impl Default for VolumeOptions {
     fn default() -> Self {
@@ -77,7 +77,7 @@ impl Default for VolumeOptions {
             visible: true,
             style: SurfaceStyle::default(),
             map: None,
-            map_limits: None,
+            map_style: MapStyle::default(),
         }
     }
 }
@@ -90,7 +90,7 @@ pub(crate) struct Display {
     pub options: VolumeOptions,
     grid: Option<Grid>,
     pub range: Option<[f32; 2]>,
-    pub mapped_range: Option<[f32; 2]>,
+    pub mapped_values: Option<SurfaceValues>,
     pub outside: usize,
     pub dirty: bool,
     geometry_dirty: bool,
@@ -107,7 +107,7 @@ impl Default for Display {
             options: Default::default(),
             grid: None,
             range: None,
-            mapped_range: None,
+            mapped_values: None,
             outside: 0,
             dirty: true,
             geometry_dirty: true,
@@ -139,18 +139,17 @@ impl Display {
                 options = *saved;
             } else if options.map == Some(options.field) {
                 options.map = None;
-                options.map_limits = None;
+                options.map_style.custom = None;
             }
             self.grid = None;
             self.range = None;
         } else if old.map != options.map {
-            options.map_limits = None;
+            options.map_style.custom = None;
         }
         self.geometry_dirty |= old.field != options.field || old.level != options.level;
         self.samples_dirty |= self.geometry_dirty || old.map != options.map;
-        self.color_dirty |= self.samples_dirty
-            || old.style != options.style
-            || old.map_limits != options.map_limits;
+        self.color_dirty |=
+            self.samples_dirty || old.style != options.style || old.map_style != options.map_style;
         self.options = options;
         self.dirty = true;
     }
@@ -200,12 +199,13 @@ impl Display {
         if self.samples_dirty {
             self.samples.clear();
             self.outside = 0;
-            self.mapped_range = None;
+            self.mapped_values = None;
             if let Some(index) = options.map {
                 let grid = fields.grid(index)?;
                 let sampler = Sampler::new(&grid)?;
                 self.samples = self.active.iter().map(|v| sampler.at(v.position)).collect();
-                self.mapped_range = range(self.samples.iter().flatten().copied());
+                self.mapped_values =
+                    SurfaceValues::from_samples(self.samples.iter().flatten().copied());
                 self.outside = self.samples.iter().filter(|s| s.is_none()).count();
             }
             self.samples_dirty = false;
@@ -213,13 +213,15 @@ impl Display {
         if !self.color_dirty {
             return Ok(());
         }
-        let limits = options
-            .map_limits
-            .or(self.mapped_range)
-            .unwrap_or([-1., 1.]);
+        let scale = self
+            .mapped_values
+            .map(|values| options.map_style.scale(values));
         for (i, v) in Arc::make_mut(&mut self.active).iter_mut().enumerate() {
             let rgb = if options.map.is_some() {
-                self.samples[i].map_or([128; 3], |x| map_color(x, limits))
+                match (&scale, self.samples[i]) {
+                    (Some(scale), Some(value)) => scale.color(value),
+                    _ => [128; 3],
+                }
             } else if v.sign > 0. {
                 options.style.positive
             } else {
@@ -270,14 +272,6 @@ fn range(iter: impl Iterator<Item = f32>) -> Option<[f32; 2]> {
     iter.filter(|v| v.is_finite()).fold(None, |range, v| {
         Some(range.map_or([v, v], |[a, b]: [f32; 2]| [a.min(v), b.max(v)]))
     })
-}
-pub fn map_color(value: f32, [min, max]: [f32; 2]) -> [u8; 3] {
-    let (end, t) = if value < 0. {
-        ([59., 76., 192.], value / min.min(-f32::MIN_POSITIVE))
-    } else {
-        ([180., 4., 38.], value / max.max(f32::MIN_POSITIVE))
-    };
-    end.map(|c| (221. + (c - 221.) * t.clamp(0., 1.)).round() as u8)
 }
 /// Interpolate in the map's lattice, including non-orthogonal and reversed axes.
 struct Sampler<'a> {
@@ -359,9 +353,6 @@ mod tests {
             sample.at(grid.point([2, 3, 1])).unwrap(),
             f(grid.point([2, 3, 1]))
         );
-        assert_eq!(map_color(0., [-1., 4.]), [221; 3]);
-        assert_eq!(map_color(-1., [-1., 4.]), [59, 76, 192]);
-        assert_eq!(map_color(4., [-1., 4.]), [180, 4, 38]);
     }
     #[test]
     fn held_snapshot_keeps_its_color_and_is_not_drawn_twice() {
@@ -373,9 +364,24 @@ mod tests {
         d.options.map = Some(1);
         d.update(&fields).unwrap();
         d.dirty = false;
+        let mut styled = d.options;
+        styled.map_style.custom = Some([0., 0.5, 1.]);
+        styled.map_style.high = [40, 200, 30];
+        d.configure(styled);
+        assert!(!d.geometry_dirty && !d.samples_dirty);
+        d.update(&fields).unwrap();
+        let scale = styled.map_style.scale(d.mapped_values.unwrap());
+        assert!(
+            d.active
+                .iter()
+                .zip(&d.samples)
+                .all(|(vertex, value)| vertex.color[..3] == scale.color(value.unwrap()))
+        );
+        assert!(d.active.iter().any(|v| v.color[..3] == [40, 200, 30]));
+        d.dirty = false;
         let first = d.vertices(true, usize::MAX).unwrap().into_owned();
         assert!(!first.is_empty());
-        assert_eq!(d.mapped_range, Some([0., 1.]));
+        assert_eq!(d.mapped_values.unwrap().limits, [0., 1.]);
         d.hold("A");
         assert_eq!(d.vertices(true, usize::MAX).unwrap().len(), first.len());
         let mut options = d.options;

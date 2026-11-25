@@ -3,9 +3,11 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 pub mod settings;
+mod color_scale;
+pub use color_scale::{AutoFit, ColorScale, MapStyle, SurfaceValues};
 mod surface;
 mod volume;
-pub use volume::{VolumeOptions, SurfaceStyle, map_color};
+pub use volume::{VolumeOptions, SurfaceStyle};
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -673,8 +675,8 @@ impl Viewer {
     pub fn volume_range(&self) -> Option<[f32; 2]> {
         self.volume_display.range
     }
-    pub fn mapped_range(&self) -> Option<[f32; 2]> {
-        self.volume_display.mapped_range
+    pub fn mapped_values(&self) -> Option<SurfaceValues> {
+        self.volume_display.mapped_values
     }
     pub fn outside_map(&self) -> usize {
         self.volume_display.outside

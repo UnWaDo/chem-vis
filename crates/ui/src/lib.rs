@@ -2,6 +2,7 @@
 //! core.
 
 mod auxiliary;
+mod color_scale;
 mod inbox;
 mod plots;
 mod source;
@@ -1117,6 +1118,8 @@ impl MolvizApp {
                     ui.color_edit_button_srgb(&mut options.style.negative);
                     ui.label("Negative");
                 });
+            } else {
+                color_scale::palette(ui, &mut options.map_style);
             }
             ui.add(egui::Slider::new(&mut options.style.opacity, 0.0..=1.).text("Opacity"));
         });
@@ -1151,51 +1154,9 @@ impl MolvizApp {
             pick(self.document_generation);
         }
         if options.map.is_some() && same_field && options.map == self.viewer.volume_options().map {
-            if let Some(limits) = options.map_limits.or(self.viewer.mapped_range()) {
-                let [lo, hi] = [limits[0].min(0.), limits[1].max(0.)];
-                let (rect, _) = ui
-                    .allocate_exact_size(vec2(ui.available_width().min(300.), 9.), Sense::hover());
-                for i in 0..64 {
-                    let t = i as f32 / 63.;
-                    let v = lo + (hi - lo) * t;
-                    let [r, g, b] = molviz_app::map_color(v, [lo, hi]);
-                    let x = rect.left() + rect.width() * i as f32 / 64.;
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(
-                            pos2(x, rect.top()),
-                            vec2(rect.width() / 64. + 0.5, rect.height()),
-                        ),
-                        0.,
-                        Color32::from_rgb(r, g, b),
-                    );
-                }
-                ui.label(format!("Color scale   {lo:.3e} to {hi:.3e}"));
-                ui.collapsing("Scale limits", |ui| {
-                    let mut auto = options.map_limits.is_none();
-                    ui.checkbox(&mut auto, "Fit to surface values");
-                    if auto {
-                        options.map_limits = None;
-                    } else {
-                        let mut limits = options.map_limits.unwrap_or([lo, hi]);
-                        let speed = ((hi - lo) as f64 * 0.005).max(1e-10);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Min");
-                            ui.add(
-                                egui::DragValue::new(&mut limits[0])
-                                    .range(f32::MIN..=0.)
-                                    .speed(speed),
-                            );
-                            ui.label("Max");
-                            ui.add(
-                                egui::DragValue::new(&mut limits[1])
-                                    .range(0.0..=f32::MAX)
-                                    .speed(speed),
-                            );
-                        });
-                        if limits[0] < limits[1] {
-                            options.map_limits = Some(limits);
-                        }
-                    }
+            if let Some(values) = self.viewer.mapped_values() {
+                ui.push_id((self.document_generation, options.field, options.map), |ui| {
+                    color_scale::show(ui, &mut options.map_style, values);
                 });
             }
             if self.viewer.outside_map() > 0 {
