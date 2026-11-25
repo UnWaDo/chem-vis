@@ -158,7 +158,15 @@ struct VibrationBuffers {
     arrow_count: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct SurfaceVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub sign: f32,
+}
 struct Pipelines {
+    surface: wgpu::RenderPipeline,
     spheres: wgpu::RenderPipeline,
     vibrating_spheres: wgpu::RenderPipeline,
     bonds: wgpu::RenderPipeline,
@@ -167,6 +175,7 @@ struct Pipelines {
 }
 
 pub struct SceneRenderer {
+    surface: Option<(wgpu::Buffer, u32)>,
     pipelines: Pipelines,
     arrow_mesh: wgpu::Buffer,
     arrow_mesh_vertices: u32,
@@ -218,7 +227,7 @@ impl SceneRenderer {
 
         let pipeline =
             |label, vs, fs, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], cull_mode| {
-                let topology = if vs == "vs_arrow" {
+                let topology = if matches!(vs, "vs_arrow" | "vs_surface") {
                     wgpu::PrimitiveTopology::TriangleList
                 } else {
                     wgpu::PrimitiveTopology::TriangleStrip
@@ -282,6 +291,17 @@ impl SceneRenderer {
         // Drawing the back of the box keeps bonds visible with the camera inside it.
         let bond_cull = Some(wgpu::Face::Front);
         let pipelines = Pipelines {
+            surface: pipeline(
+                "isosurface",
+                "vs_surface",
+                "fs_surface",
+                &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<SurfaceVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32],
+                })],
+                None,
+            ),
             spheres: pipeline(
                 "spheres",
                 "vs_sphere",
@@ -340,10 +360,23 @@ impl SceneRenderer {
             bind_group,
             sample_count,
             scene: None,
+            surface: None,
             target: None,
         }
     }
 
+    pub fn set_surface(&mut self, device: &wgpu::Device, vertices: &[SurfaceVertex]) {
+        self.surface = (!vertices.is_empty()).then(|| {
+            (
+                device.create_buffer_init(&BufferInitDescriptor {
+                    label: Some("volume isosurface"),
+                    contents: bytemuck::cast_slice(vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+                vertices.len() as u32,
+            )
+        });
+    }
     /// Replaces the scene.
     pub fn set_scene(&mut self, device: &wgpu::Device, data: SceneData<'_>) {
         assert_eq!(data.positions.len(), data.radii.len());
@@ -538,6 +571,12 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some((buffer, count)) = &self.surface {
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(&self.pipelines.surface);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+            }
             if let Some(scene) = &self.scene {
                 let pipelines = &self.pipelines;
                 let vibration = scene.vibration.as_ref();

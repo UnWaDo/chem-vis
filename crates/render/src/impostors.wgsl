@@ -307,3 +307,21 @@ fn fs_arrow(in: ArrowVarying) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(encoded(shade(linear(u.arrow_color.rgb), normal, ray)), 1.0);
 }
+
+struct SurfaceVarying {
+    @builtin(position) clip:vec4<f32>,
+    @location(0) normal:vec3<f32>,
+    @location(1) sign:f32,
+};
+@vertex fn vs_surface(@location(0) p:vec3<f32>, @location(1) n:vec3<f32>, @location(2) sign:f32)->SurfaceVarying {
+    var out:SurfaceVarying;
+    out.clip=u.projection*u.view*vec4<f32>(p,1.);
+    out.normal=(u.view*vec4<f32>(n,0.)).xyz;
+    out.sign=sign;
+    return out;
+}
+@fragment fn fs_surface(in:SurfaceVarying)->@location(0) vec4<f32> {
+    let shade=0.45+0.55*abs(dot(normalize(in.normal),normalize(vec3<f32>(-0.4,0.5,1.))));
+    let color=select(vec3<f32>(0.94,0.42,0.23),vec3<f32>(0.25,0.65,0.92),in.sign>0.);
+    return vec4<f32>(shade*color,1.);
+}

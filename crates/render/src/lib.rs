@@ -6,7 +6,7 @@ mod scene;
 
 pub use camera::OrbitCamera;
 pub use scene::{
-    MAX_SAMPLE_COUNT, RenderOptions, SceneData, SceneRenderer, TARGET_FORMAT, VibrationData,
+    MAX_SAMPLE_COUNT, RenderOptions, SceneData, SurfaceVertex, SceneRenderer, TARGET_FORMAT, VibrationData,
 };
 
 /// Which graphics APIs to use on this platform. GL is the fallback for weak Android drivers.

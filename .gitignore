@@ -4,3 +4,5 @@
 *.keystore
 
 /dist/
+
+/examples/

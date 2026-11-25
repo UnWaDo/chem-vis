@@ -4,6 +4,7 @@ mod cell;
 mod dataset;
 mod dcd;
 mod gaussian;
+mod h5md;
 mod lammps;
 mod openmm;
 mod orca;
@@ -13,6 +14,7 @@ mod steps;
 mod source;
 mod summary;
 mod text;
+mod volume;
 mod xtc;
 mod xyz;
 
@@ -30,6 +32,10 @@ pub const HEAD_SIZE: u64 = 8192;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Xyz,
+    H5md,
+    Cube,
+    Fchk,
+    Molden,
     Orca,
     OrcaHessian,
     /// Also the `g98.out` that xtb writes.
@@ -58,11 +64,13 @@ impl Format {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParseError {
+    #[error("{0}")]
+    Data(String),
     #[error("could not read the file: {0}")]
     Io(#[from] io::Error),
     #[error(
         "the file format is not recognised; supported are xyz (also from xtb and CREST), ORCA \
-         and Gaussian output, PDB, DCD, XTC, and LAMMPS data and dump files"
+         and Gaussian output, PDB, DCD, XTC, H5MD, Cube, FCHK, Molden, and LAMMPS data and dump files"
     )]
     UnknownFormat,
     #[error("this is the {program} output, which has no coordinates; open {instead}")]
@@ -80,6 +88,9 @@ pub enum ParseError {
 
 /// Determines the format from the first bytes of a file, whatever its name.
 pub fn detect_format(head: &[u8]) -> Option<Format> {
+    if head.starts_with(b"\x89HDF\r\n\x1a\n") {
+        return Some(Format::H5md);
+    }
     if dcd::looks_like_dcd(head) {
         return Some(Format::Dcd);
     }
@@ -87,6 +98,9 @@ pub fn detect_format(head: &[u8]) -> Option<Format> {
         return Some(Format::Xtc);
     }
     let text = String::from_utf8_lossy(head);
+    if let Some(format) = volume::detect(&text) {
+        return Some(format);
+    }
     // ORCA and CREST print the banners of programs they call, so look for them first.
     let format = if text.trim_start().lines().next().is_some_and(|line| line.trim_end() == "$orca_hessian_file") {
         Format::OrcaHessian
@@ -134,13 +148,15 @@ pub fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
 }
 
 fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
-    let (file, source) = if matches!(format, Format::Dcd | Format::Xtc) {
+    let (file, source) = if matches!(format, Format::Dcd | Format::Xtc | Format::H5md) {
         (file, None)
     } else {
         let (file, source) = source::share(file);
         (file, Some(source))
     };
     let mut result = match format {
+        Format::H5md => h5md::open(file),
+        Format::Cube | Format::Fchk | Format::Molden => volume::open(format, file),
         Format::Xyz => xyz::open(file),
         Format::Orca => orca::open(file),
         Format::OrcaHessian => Err(ParseError::HessianCompanion),

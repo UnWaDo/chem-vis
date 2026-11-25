@@ -3,6 +3,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 pub mod settings;
+mod surface;
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -170,6 +171,7 @@ pub enum Coloring {
 }
 
 struct Molecule {
+    volume: Option<Box<dyn molviz_core::VolumeSource>>,
     name: String,
     topology: Topology,
     trajectory: Box<dyn TrajectorySource>,
@@ -263,6 +265,12 @@ pub struct Viewer {
     auto_rebond: bool,
     style: AtomStyle,
     molecule: Option<Molecule>,
+    volume_field: usize,
+    volume_level: f32,
+    volume_visible: bool,
+    surface_dirty: bool,
+    volume_grid: Option<molviz_core::Grid>,
+    surface_bounds: Vec<[f32; 3]>,
     project: Option<Project>,
     storage: Option<Storage>,
     settings: Settings,
@@ -296,6 +304,12 @@ impl Viewer {
             auto_rebond: false,
             style: AtomStyle::default(),
             molecule: None,
+            volume_field: 0,
+            volume_level: 0.03,
+            volume_visible: true,
+            surface_dirty: true,
+            volume_grid: None,
+            surface_bounds: vec![],
             project: None,
             storage: None,
             settings: Settings::default(),
@@ -602,6 +616,7 @@ impl Viewer {
             let type_map = TypeMap::guess(&result.type_table);
             let charges = charge_sets(result.charges, &result.topology.charges);
             Ok(Molecule {
+                volume: result.volume,
                 name: name.to_owned(),
                 bonds_from_file: !result.topology.bonds.is_empty(),
                 topology: result.topology,
@@ -631,6 +646,11 @@ impl Viewer {
                 self.coloring = Coloring::Element;
                 self.measurements.clear();
                 self.selection.clear();
+                self.volume_field = molecule.volume.as_ref().map_or(0, |v| v.default_field());
+                self.volume_level = molecule.volume.as_ref().map_or(0.03, |v| v.default_level());
+                self.volume_grid = None;
+                self.volume_visible = true;
+                self.surface_dirty = true;
                 self.molecule = Some(molecule);
                 self.error = None;
                 self.stale = Stale::Scene;
@@ -648,6 +668,72 @@ impl Viewer {
         self.molecule.as_ref().map_or(&[], |m| m.summary.as_slice())
     }
 
+    pub fn volume_fields(&self) -> &[String] {
+        self.molecule
+            .as_ref()
+            .and_then(|m| m.volume.as_ref())
+            .map_or(&[], |v| v.labels())
+    }
+    pub fn volume_options(&self) -> (usize, f32, bool) {
+        (self.volume_field, self.volume_level, self.volume_visible)
+    }
+    pub fn set_volume_options(&mut self, field: usize, level: f32, visible: bool) {
+        if field >= self.volume_fields().len() || !level.is_finite() || level <= 0. {
+            return;
+        }
+        if self.volume_options() != (field, level, visible) {
+            if self.volume_field != field {
+                self.volume_grid = None;
+            }
+            self.volume_field = field;
+            self.volume_level = level;
+            self.volume_visible = visible;
+            self.surface_dirty = true;
+        }
+    }
+    fn sync_surface(&mut self, renderer: &mut SceneRenderer, device: &wgpu::Device) {
+        if !self.surface_dirty {
+            return;
+        }
+        self.surface_dirty = false;
+        self.surface_bounds.clear();
+        let mesh = (|| {
+            if let (true, Some(source)) = (
+                self.volume_visible,
+                self.molecule.as_ref().and_then(|m| m.volume.as_ref()),
+            ) {
+                if let Some(grid) = &self.volume_grid {
+                    return surface::mesh(grid, self.volume_level);
+                }
+                let grid = source.grid(self.volume_field)?;
+                let result = surface::mesh(&grid, self.volume_level);
+                if let std::borrow::Cow::Owned(grid) = grid {
+                    self.volume_grid = Some(grid);
+                }
+                return result;
+            }
+            Ok(vec![])
+        })()
+        .unwrap_or_else(|e| {
+            self.error = Some(e);
+            Vec::new()
+        });
+        if !mesh.is_empty() {
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for v in &mesh {
+                let p = Vec3::from(v.position);
+                min = min.min(p);
+                max = max.max(p);
+            }
+            for i in 0..8 {
+                self.surface_bounds.push(std::array::from_fn(|d| {
+                    if i & (1 << d) == 0 { min[d] } else { max[d] }
+                }));
+            }
+        }
+        renderer.set_surface(device, &mesh);
+    }
     pub fn companion_notes(&self) -> &[String] {
         self.molecule.as_ref().map_or(&[], |m| &m.companion_notes)
     }
@@ -1203,6 +1289,8 @@ impl Viewer {
         queue: &wgpu::Queue,
         aspect: f32,
     ) {
+        let surface_changed = self.surface_dirty;
+        self.sync_surface(renderer, device);
         self.update_camera(aspect);
         let new_scene = self.stale == Stale::Scene;
         match (self.stale, &self.molecule) {
@@ -1244,7 +1332,7 @@ impl Viewer {
             _ => {}
         }
         if let Some(molecule) = &self.molecule
-            && (self.stale != Stale::Nothing || molecule.mode.is_some())
+            && (surface_changed || self.stale != Stale::Nothing || molecule.mode.is_some())
         {
             let followed_fit = self.fitted.as_ref().is_some_and(|f| f.camera == self.camera);
             let mut radii = self.radii.clone();
@@ -1254,7 +1342,14 @@ impl Viewer {
                     *radius += Vec3::from(*displacement).length() * extent;
                 }
             }
-            self.camera.update_atom_bounds(&molecule.positions, &radii);
+            if self.surface_bounds.is_empty() {
+                self.camera.update_atom_bounds(&molecule.positions, &radii);
+            } else {
+                let mut points = molecule.positions.clone();
+                points.extend(&self.surface_bounds);
+                radii.resize(points.len(), 0.);
+                self.camera.update_atom_bounds(&points, &radii);
+            }
             if followed_fit && let Some(fitted) = &mut self.fitted {
                 fitted.camera = self.camera.clone();
             }
@@ -1281,7 +1376,11 @@ impl Viewer {
             .as_ref()
             .is_some_and(|fitted| fitted.camera == self.camera && fitted.aspect != aspect);
         if let (true, Some(molecule)) = (self.fit_pending || reshaped, &self.molecule) {
-            let center = center_of_mass(&molecule.positions, &molecule.topology);
+            let center = if molecule.positions.is_empty() && !self.surface_bounds.is_empty() {
+                (Vec3::from(self.surface_bounds[0]) + Vec3::from(self.surface_bounds[7])) * 0.5
+            } else {
+                center_of_mass(&molecule.positions, &molecule.topology)
+            };
             let (mut radii, _, _) = style_atoms(self.style, &molecule.topology, None);
             // Reserve the animation's full swing when fitting a selected normal mode.
             if let Some((_, mode)) = &molecule.mode {
@@ -1289,7 +1388,15 @@ impl Viewer {
                     *radius += Vec3::from(*displacement).length() * self.amplitude;
                 }
             }
-            self.camera.fit_atoms(center, &molecule.positions, &radii, aspect);
+            if self.surface_bounds.is_empty() {
+                self.camera
+                    .fit_atoms(center, &molecule.positions, &radii, aspect);
+            } else {
+                let mut points = molecule.positions.clone();
+                points.extend(&self.surface_bounds);
+                radii.resize(points.len(), 0.);
+                self.camera.fit_atoms(center, &points, &radii, aspect);
+            }
             self.fit_pending = false;
             self.fitted = Some(Fitted {
                 camera: self.camera.clone(),

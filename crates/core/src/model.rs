@@ -151,6 +151,7 @@ pub struct CalcResult {
     /// Calculation results and metadata with references into the original input.
     pub summary: Vec<SummaryBlock>,
     pub source: Option<Box<dyn TextSource>>,
+    pub volume: Option<Box<dyn crate::VolumeSource>>,
     /// Companion files used or left ambiguous while opening this dataset.
     pub companion_notes: Vec<String>,
 }
@@ -202,6 +203,7 @@ impl CalcResult {
             excitations: None,
             summary: Vec::new(),
             source: None,
+            volume: None,
             companion_notes: Vec::new(),
         }
     }

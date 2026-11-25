@@ -39,6 +39,10 @@ impl Format {
     /// A stable name, for caches and settings.
     pub fn name(self) -> &'static str {
         match self {
+            Self::H5md => "h5md",
+            Self::Fchk => "fchk",
+            Self::Molden => "molden",
+            Self::Cube => "cube",
             Self::Xyz => "xyz",
             Self::Orca => "orca",
             Self::OrcaHessian => "orca-hessian",
@@ -57,6 +61,10 @@ impl Format {
 
     pub fn from_name(name: &str) -> Option<Self> {
         [
+            Self::H5md,
+            Self::Fchk,
+            Self::Molden,
+            Self::Cube,
             Self::Xyz,
             Self::Orca,
             Self::OrcaHessian,

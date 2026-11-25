@@ -192,6 +192,7 @@ enum PanelTab {
     /// The optimizations, sets of modes and so on of the file open.
     Sections,
     Summary,
+    Volume,
 }
 
 impl MolvizApp {
@@ -336,6 +337,8 @@ impl MolvizApp {
         self.source = source::SourceView::default();
         self.panel_tab = if self.viewer.project().is_some() && self.viewer.opened_path().is_none() {
             PanelTab::Files
+        } else if !self.viewer.volume_fields().is_empty() {
+            PanelTab::Volume
         } else {
             PanelTab::Sections
         };
@@ -996,6 +999,7 @@ impl MolvizApp {
             PanelTab::Files => has_files,
             PanelTab::Sections => has_sections,
             PanelTab::Summary => has_summary,
+            PanelTab::Volume => !self.viewer.volume_fields().is_empty(),
         };
         if !current_available {
             self.panel_tab = if has_sections { PanelTab::Sections } else if has_files { PanelTab::Files } else { PanelTab::Summary };
@@ -1006,6 +1010,11 @@ impl MolvizApp {
                 (PanelTab::Files, "Files", has_files),
                 (PanelTab::Sections, "Sections", has_sections),
                 (PanelTab::Summary, "Summary", has_summary),
+                (
+                    PanelTab::Volume,
+                    "Volume",
+                    !self.viewer.volume_fields().is_empty(),
+                ),
             ] {
                 if shown {
                     ui.selectable_value(&mut self.panel_tab, tab, label);
@@ -1024,9 +1033,41 @@ impl MolvizApp {
             PanelTab::Files => self.file_list(ui),
             PanelTab::Sections => self.section_list(ui),
             PanelTab::Summary => self.summary_list(ui),
+            PanelTab::Volume => self.volume_panel(ui),
         }
     }
 
+    fn volume_panel(&mut self, ui: &mut egui::Ui) -> Picked {
+        let (mut field, mut level, mut visible) = self.viewer.volume_options();
+        let labels = self.viewer.volume_fields();
+        if labels.is_empty() {
+            return Picked::Nothing;
+        }
+        if labels.len() > 1 {
+            egui::ComboBox::from_id_salt("volume field")
+                .selected_text(&labels[field])
+                .show_ui(ui, |ui| {
+                    for (i, label) in labels.iter().enumerate() {
+                        ui.selectable_value(&mut field, i, label);
+                    }
+                });
+        } else {
+            ui.label(&labels[field]);
+        }
+        ui.checkbox(&mut visible, "Show isosurface");
+        ui.horizontal(|ui| {
+            ui.label("Isovalue");
+            let speed = (level as f64 * 0.02).max(1e-8);
+            ui.add(
+                egui::DragValue::new(&mut level)
+                    .speed(speed)
+                    .range(1e-10..=1e8),
+            );
+        });
+        ui.weak("Blue  +     Orange  -");
+        self.viewer.set_volume_options(field, level, visible);
+        Picked::Nothing
+    }
     fn load_source(&mut self, first: u64, target: u64) -> bool {
         if let Some(page) = self.viewer.source_lines(first, source::PAGE_LINES) {
             self.source.set_page(page, target);

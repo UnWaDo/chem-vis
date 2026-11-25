@@ -18,3 +18,6 @@ pub use typemap::{TypeInfo, TypeMap};
 
 /// Hartree to kcal/mol.
 pub const KCAL_PER_HARTREE: f64 = 627.509_474;
+
+mod volume;
+pub use volume::{Grid, VolumeSource};

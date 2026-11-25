@@ -9,3 +9,4 @@ molly = "0.7"
 molviz-core.workspace = true
 molviz-vfs.workspace = true
 thiserror.workspace = true
+hdf5-pure = "0.48"

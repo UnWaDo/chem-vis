@@ -73,6 +73,11 @@ async function testViewer(url) {
     await page.waitForFunction(key => localStorage.getItem(key)?.includes("/water.xyz"), settings);
     assert.ok(!demo.equals(await canvas.screenshot()), "Opening water should change the view");
 
+    // A signed scalar field exercises both surface pipelines on an atom-free grid.
+    const cube = "field\nsigned\n0 0 0 0\n-2 1 0 0\n-2 0 1 0\n-2 0 0 1\n-1 -1 -1 -1 1 1 1 1\n";
+    await page.locator("#picker").setInputFiles(file("signed.cube", cube));
+    await page.waitForFunction(key => localStorage.getItem(key)?.includes("/signed.cube"), settings);
+
     await page.locator("#picker").setInputFiles([file("xtbopt.xyz", trajectory), file("notes.txt", "notes")]);
     await waitForDataset(page, "xtbopt.xyz");
     await fs.mkdir(path.join(root, "md"));
