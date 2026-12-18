@@ -1,0 +1,26 @@
+version = 1
+style = "GaussView"
+labels = "None"
+show_cell = true
+show_arrows = false
+
+[appearance]
+orthographic = true
+background = [255, 255, 255]
+bond_color = [55, 62, 70]
+atom_scale = 1.15
+bond_scale = 1.1
+
+[appearance.lighting]
+direction = [-0.3, 0.45]
+ambient = 0.46
+gloss = 0.1
+
+[appearance.element_colors]
+C = [78, 88, 98]
+H = [214, 219, 224]
+O = [220, 48, 47]
+N = [42, 94, 210]
+
+[appearance.element_scales]
+H = 0.85

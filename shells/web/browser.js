@@ -214,10 +214,11 @@ async function main() {
     catch(error){open_error(String(error));}
   };
   await start(canvas, picker, folder, generation=>{cubeGeneration=generation;cubes.click();}, openRecent, openLink,
-    text => {
+    (text, filename = "project.toml") => {
       const anchor = document.createElement("a");
-      anchor.href = URL.createObjectURL(new Blob([text], {type:"application/toml"}));
-      anchor.download = "project.toml";
+      const type = filename.endsWith(".xyz") ? "chemical/x-xyz" : "application/toml";
+      anchor.href = URL.createObjectURL(new Blob([text], {type}));
+      anchor.download = filename;
       anchor.click();
       setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
     });

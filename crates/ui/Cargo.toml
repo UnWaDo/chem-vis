@@ -12,3 +12,7 @@ molviz-app.workspace = true
 molviz-core.workspace = true
 molviz-render.workspace = true
 molviz-vfs.workspace = true
+
+[dev-dependencies]
+png = "0.18"
+pollster.workspace = true

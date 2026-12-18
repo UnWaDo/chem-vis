@@ -414,3 +414,79 @@ fn transparent_surfaces_blend_back_to_front_independently_of_submission_order() 
     let opaque = triangle(0.4, [220, 20, 20, 255]);
     assert_eq!(center(&[far, opaque].concat()), center(&opaque));
 }
+
+#[test]
+fn moving_the_light_changes_the_lit_side_without_moving_the_sphere() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = SceneRenderer::new(&gpu.adapter, &gpu.device);
+    let view = camera(1.4);
+    renderer.set_scene(
+        &gpu.device,
+        SceneData {
+            positions: &[[0., 0., 0.]],
+            radii: &[1.],
+            colors: &[[178, 178, 178, 255]],
+            ..Default::default()
+        },
+    );
+    let mut lit = |x, ambient| {
+        let mut options = RenderOptions::new(BACKGROUND);
+        options.lighting.direction = [x, 0.];
+        options.lighting.ambient = ambient;
+        options.lighting.gloss = 0.;
+        renderer.render(&gpu.device, &gpu.queue, &view, SIZE, &options);
+        pixels(&gpu, &renderer)
+    };
+    let left = lit(-0.9, 0.25);
+    let right = lit(0.9, 0.25);
+    let even = lit(0.9, 1.);
+    let side = |p: &[[u8; 4]]| {
+        let y = SIZE.1 / 2;
+        i32::from(at(p, SIZE.0 / 2 - 60, y)[0]) - i32::from(at(p, SIZE.0 / 2 + 60, y)[0])
+    };
+    assert!(side(&left) > 40);
+    assert!(side(&right) < -40);
+    assert_eq!(side(&even), 0);
+    assert_eq!(share_of_scene(&left), share_of_scene(&right));
+}
+
+#[test]
+fn parallel_view_preserves_equal_radii_at_different_depths_and_connects_the_bond() {
+    let Some(gpu) = gpu() else { return };
+    let mut renderer = SceneRenderer::new(&gpu.adapter, &gpu.device);
+    let mut view = OrbitCamera::default();
+    view.orthographic = true;
+    let positions = [[-1., 0., -4.], [1., 0., 4.]];
+    let radii = [0.4; 2];
+    let aspect = SIZE.0 as f32 / SIZE.1 as f32;
+    view.fit_atoms(Vec3::ZERO, &positions, &radii, aspect);
+    renderer.set_scene(
+        &gpu.device,
+        SceneData {
+            positions: &positions,
+            radii: &radii,
+            colors: &[[255, 0, 0, 255], [0, 160, 255, 255]],
+            bonds: &[[0, 1]],
+            bond_radius: 0.11,
+            ..Default::default()
+        },
+    );
+    let pixels = render(&gpu, &mut renderer, &view);
+    save("parallel.png", &pixels);
+    let extent = |p| {
+        let ndc = view.to_screen(Vec3::from_array(p), aspect);
+        let x = ((ndc.x + 1.) * SIZE.0 as f32 / 2.) as u32;
+        let (origin, dir) = view.ray(ndc, aspect);
+        assert!(dir.cross(Vec3::from_array(p) - origin).length() < 1e-4);
+        (0..SIZE.1)
+            .filter(|&y| !is_background(at(&pixels, x, y)))
+            .count()
+    };
+    let a = extent(positions[0]);
+    let b = extent(positions[1]);
+    assert!(
+        a > 40 && a.abs_diff(b) <= 1,
+        "projected sphere heights {a}, {b}"
+    );
+    assert!(!is_background(at(&pixels, SIZE.0 / 2, SIZE.1 / 2)));
+}

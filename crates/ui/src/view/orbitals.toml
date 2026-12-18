@@ -1,0 +1,25 @@
+version = 1
+style = "Sticks"
+labels = "None"
+show_cell = false
+show_arrows = false
+
+[appearance]
+orthographic = true
+background = [242, 245, 249]
+atom_scale = 0.72
+bond_scale = 0.72
+
+[appearance.lighting]
+direction = [-0.3, 0.46]
+ambient = 0.38
+gloss = 0.15
+
+[appearance.element_colors]
+H = [188, 193, 205]
+C = [50, 56, 68]
+
+[appearance.surface]
+positive = [39, 114, 211]
+negative = [237, 110, 50]
+opacity = 0.62

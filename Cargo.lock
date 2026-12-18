@@ -1608,6 +1608,7 @@ dependencies = [
  "glam",
  "png",
  "pollster 0.4.0",
+ "serde",
  "wgpu",
 ]
 
@@ -1622,6 +1623,8 @@ dependencies = [
  "molviz-core",
  "molviz-render",
  "molviz-vfs",
+ "png",
+ "pollster 0.4.0",
 ]
 
 [[package]]

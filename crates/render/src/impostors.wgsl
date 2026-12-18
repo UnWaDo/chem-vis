@@ -13,6 +13,8 @@ struct Uniforms {
     // Shaft radius, head radius, head length and the length of the longest arrow, in angstroms.
     arrow: vec4<f32>,
     arrow_color: vec4<f32>,
+    // Screen-space light position on a unit disk, ambient intensity and gloss.
+    light: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -30,13 +32,31 @@ fn encoded(color: vec3<f32>) -> vec3<f32> {
     return pow(max(color, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
 }
 
+fn light_direction() -> vec3<f32> {
+    return vec3<f32>(u.light.xy, sqrt(max(1.0 - dot(u.light.xy, u.light.xy), 0.0)));
+}
+
 fn shade(color: vec3<f32>, normal: vec3<f32>, ray: vec3<f32>) -> vec3<f32> {
-    let light = normalize(vec3<f32>(-0.4, 0.6, 0.7));
+    let light = light_direction();
     let half_vector = normalize(light - ray);
     let diffuse = max(dot(normal, light), 0.0);
     let specular = pow(max(dot(normal, half_vector), 0.0), 60.0);
     let rim = pow(1.0 - max(-dot(normal, ray), 0.0), 3.0);
-    return color * (0.28 + 0.72 * diffuse - 0.12 * rim) + vec3<f32>(0.3 * specular);
+    let ambient = u.light.z;
+    let illumination = mix(diffuse - rim / 6.0, 1.0, ambient);
+    return color * illumination + vec3<f32>(u.light.w * specular);
+}
+
+fn parallel_view() -> bool {
+    return u.projection[3][3] > 0.5;
+}
+
+fn view_ray(position: vec3<f32>) -> vec3<f32> {
+    return select(normalize(position), vec3<f32>(0.0, 0.0, -1.0), parallel_view());
+}
+
+fn view_origin(position: vec3<f32>) -> vec3<f32> {
+    return select(vec3<f32>(0.0), vec3<f32>(position.xy, 0.0), parallel_view());
 }
 
 fn fragment_depth(view_position: vec3<f32>) -> f32 {
@@ -91,10 +111,10 @@ fn sphere_vertex(vertex: u32, position: vec3<f32>, radius: f32, color: vec4<f32>
     // A quad through the centre, facing the camera, large enough for the perspective silhouette.
     let distance2 = dot(center, center);
     let silhouette = sqrt(distance2 / max(distance2 - radius * radius, 1e-4 * distance2));
-    let forward = normalize(center);
+    let forward = view_ray(center);
     let right = perpendicular(forward);
     let up = cross(right, forward);
-    let offset = (right * corner.x + up * corner.y) * radius * silhouette * 1.1;
+    let offset = (right * corner.x + up * corner.y) * radius * select(silhouette, 1.0, parallel_view()) * 1.1;
 
     var out: SphereVarying;
     out.view_position = center + offset;
@@ -107,17 +127,19 @@ fn sphere_vertex(vertex: u32, position: vec3<f32>, radius: f32, color: vec4<f32>
 
 @fragment
 fn fs_sphere(in: SphereVarying) -> Fragment {
-    let ray = normalize(in.view_position);
-    let along = dot(ray, in.center);
-    let center2 = dot(in.center, in.center);
-    let closest2 = max(center2 - along * along, 0.0);
+    let ray = view_ray(in.view_position);
+    let origin = view_origin(in.view_position);
+    let to_center = in.center - origin;
+    let along = dot(ray, to_center);
+    let offset = to_center - ray * along;
+    let closest2 = dot(offset, offset);
     let alpha = edge_alpha(sqrt(closest2) / in.radius);
     if alpha <= 0.0 {
         discard;
     }
 
     let t = along - sqrt(max(in.radius * in.radius - closest2, 0.0));
-    let hit = ray * t;
+    let hit = origin + ray * t;
     let depth = fragment_depth(hit);
     if depth < 0.0 {
         discard;
@@ -208,19 +230,21 @@ fn bond_vertex(
 
 @fragment
 fn fs_bond(in: BondVarying) -> Fragment {
-    let ray = normalize(in.view_position);
+    let ray = view_ray(in.view_position);
     let length = sqrt(dot(in.axis, in.axis));
     let direction = in.axis / length;
 
     // The ray relative to the axis: |origin + t * ray|^2 - radius^2 = 0 after removing the component
     // along the axis, with a quadratic a t^2 + 2 b t + c.
-    let origin = -in.start;
+    let origin = view_origin(in.view_position) - in.start;
     let ray_along = dot(direction, ray);
     let origin_along = dot(direction, origin);
-    let a = max(1.0 - ray_along * ray_along, 1e-6);
-    let b = dot(origin, ray) - origin_along * ray_along;
-    let distance2 = dot(origin, origin) - origin_along * origin_along;
-    let closest2 = max(distance2 - b * b / a, 0.0);
+    let perpendicular_ray = ray - direction * ray_along;
+    let to_axis = origin - direction * origin_along;
+    let a = max(dot(perpendicular_ray, perpendicular_ray), 1e-8);
+    let t_mid = -dot(to_axis, perpendicular_ray) / a;
+    let closest = to_axis + t_mid * perpendicular_ray;
+    let closest2 = dot(closest, closest);
 
     let radius = in.radius;
     let alpha = edge_alpha(sqrt(closest2) / radius);
@@ -228,14 +252,13 @@ fn fs_bond(in: BondVarying) -> Fragment {
         discard;
     }
 
-    let c = distance2 - radius * radius;
-    let t = (-b - sqrt(max(b * b - a * c, 0.0))) / a;
+    let t = t_mid - sqrt(max((radius * radius - closest2) / a, 0.0));
     let height = origin_along + t * ray_along;
     if height < 0.0 || height > length {
         discard;
     }
 
-    let hit = ray * t;
+    let hit = view_origin(in.view_position) + ray * t;
     let depth = fragment_depth(hit);
     if depth < 0.0 {
         discard;
@@ -299,7 +322,7 @@ fn vs_arrow(
 
 @fragment
 fn fs_arrow(in: ArrowVarying) -> @location(0) vec4<f32> {
-    let ray = normalize(in.view_position);
+    let ray = view_ray(in.view_position);
     var normal = normalize(in.normal);
     // Inside faces seen through a gap still get light.
     if dot(normal, ray) > 0.0 {
@@ -321,6 +344,8 @@ struct SurfaceVarying {
     return out;
 }
 @fragment fn fs_surface(in:SurfaceVarying)->@location(0) vec4<f32> {
-    let shade=0.45+0.55*abs(dot(normalize(in.normal),normalize(vec3<f32>(-0.4,0.5,1.))));
-    return vec4<f32>(shade*in.color.rgb,in.color.a);
+    // Two-sided surfaces use a softer fill to keep the opposite phase legible.
+    let diffuse = abs(dot(normalize(in.normal), light_direction()));
+    let shade = mix(diffuse, 1.0, mix(0.24, 1.0, u.light.z));
+    return vec4<f32>(shade * in.color.rgb, in.color.a);
 }

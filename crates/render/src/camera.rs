@@ -12,6 +12,8 @@ const MIN_FIT_DISTANCE: f32 = 1e-3;
 pub struct OrbitCamera {
     pub target: Vec3,
     pub distance: f32,
+    /// Parallel rays, with the same scale at the orbit pivot as perspective.
+    pub orthographic: bool,
     /// From world to camera orientation.
     pub rotation: Quat,
     scene_center: Vec3,
@@ -25,6 +27,7 @@ impl Default for OrbitCamera {
         Self {
             target: Vec3::ZERO,
             distance: 10.0,
+            orthographic: false,
             rotation: Quat::IDENTITY,
             scene_center: Vec3::ZERO,
             scene_radius: 1.0,
@@ -51,13 +54,7 @@ impl OrbitCamera {
     /// must be finite and positive.
     /// Negative radii are treated as zero; atoms with non-finite positions or radii are
     /// ignored. Empty or point-sized scenes retain a small, finite viewing distance.
-    pub fn fit_atoms(
-        &mut self,
-        center: Vec3,
-        positions: &[[f32; 3]],
-        radii: &[f32],
-        aspect: f32,
-    ) {
+    pub fn fit_atoms(&mut self, center: Vec3, positions: &[[f32; 3]], radii: &[f32], aspect: f32) {
         assert_eq!(positions.len(), radii.len());
         assert!(center.is_finite());
         assert!(aspect.is_finite() && aspect > 0.0);
@@ -79,9 +76,15 @@ impl OrbitCamera {
             let p = self.rotation * offset;
             // Each side plane must be at least r from the sphere's center.
             // For example, (distance - z) * tan_x - |x| >= r * sqrt(1 + tan_x²).
-            distance = distance
-                .max(p.z + p.x.abs() / tan_x + r * (1.0 / tan_x).hypot(1.0))
-                .max(p.z + p.y.abs() / tan_y + r * (1.0 / tan_y).hypot(1.0));
+            distance = if self.orthographic {
+                distance
+                    .max((p.x.abs() + r) / tan_x)
+                    .max((p.y.abs() + r) / tan_y)
+            } else {
+                distance
+                    .max(p.z + p.x.abs() / tan_x + r * (1.0 / tan_x).hypot(1.0))
+                    .max(p.z + p.y.abs() / tan_y + r * (1.0 / tan_y).hypot(1.0))
+            };
             radius = radius.max(offset.length() + r);
             min = min.min(p - Vec3::splat(r));
             max = max.max(p + Vec3::splat(r));
@@ -146,20 +149,36 @@ impl OrbitCamera {
         self.distance = (self.distance / factor).clamp(self.scene_radius * 0.02, max);
     }
 
+    /// In parallel projection the zoom controls the field size. Keep the
+    /// eye behind the entire scene even when zooming deep into a structure.
+    pub fn eye_distance(&self) -> f32 {
+        if self.orthographic {
+            self.scene_radius * 1.1 + self.target.distance(self.scene_center) + 1.0
+        } else {
+            self.distance
+        }
+    }
+
     pub fn view(&self) -> Mat4 {
-        Mat4::from_translation(Vec3::new(0.0, 0.0, -self.distance))
+        Mat4::from_translation(Vec3::new(0.0, 0.0, -self.eye_distance()))
             * Mat4::from_quat(self.rotation)
             * Mat4::from_translation(-self.target)
     }
 
     pub fn projection(&self, aspect: f32) -> Mat4 {
+        if self.orthographic {
+            let y = self.distance * (FOV_Y * 0.5).tan();
+            let x = y * aspect;
+            // Symmetric orthographic projection with near = 0 and wgpu depth in [0, 1].
+            return Mat4::from_scale(Vec3::new(1.0 / x, 1.0 / y, -0.5 / self.eye_distance()));
+        }
         if let Some((rotation, min, max)) = self.atom_bounds {
             // Transform the fitted bounds when orbiting or panning. At the fitted
             // orientation these give the exact front/back sphere extents, even for
             // a deep scene whose nearest atom lies within 2% of the camera distance.
             let turn = self.rotation * rotation.inverse();
-            let center = turn * ((min + max) * 0.5)
-                + self.rotation * (self.scene_center - self.target);
+            let center =
+                turn * ((min + max) * 0.5) + self.rotation * (self.scene_center - self.target);
             let half = (max - min) * 0.5;
             let extent = (turn.inverse() * Vec3::Z).abs().dot(half);
             let front = self.distance - center.z - extent;
@@ -223,7 +242,9 @@ mod tests {
             camera.update_atom_bounds(&[[0.0, 0.0, z]], &[0.3]);
             assert_eq!((camera.target, camera.distance, camera.rotation), view);
             for surface in [z - 0.3, z + 0.3] {
-                let point = camera.projection(1.0) * camera.view() * Vec3::new(0.0, 0.0, surface).extend(1.0);
+                let point = camera.projection(1.0)
+                    * camera.view()
+                    * Vec3::new(0.0, 0.0, surface).extend(1.0);
                 assert!((0.0..=1.0).contains(&(point.z / point.w)));
             }
         }
@@ -265,8 +286,8 @@ mod tests {
         let mut edge: f32 = 0.0;
         for (&position, &radius) in positions.iter().zip(radii) {
             for direction in directions {
-                let point = Vec3::from_array(position)
-                    + camera.rotation.inverse() * direction * radius;
+                let point =
+                    Vec3::from_array(position) + camera.rotation.inverse() * direction * radius;
                 let clip = matrix * point.extend(1.0);
                 assert!(clip.w > 0.0, "sphere behind camera: {clip}");
                 let ndc = clip.truncate() / clip.w;
@@ -295,7 +316,10 @@ mod tests {
             assert_eq!(camera.target, center);
             assert!(camera.to_screen(center, aspect).length() < EPS);
             let edge = assert_spheres_fit(&camera, &positions, &radii, aspect);
-            assert!(edge > 0.98, "excess blank margin at aspect {aspect}: {edge}");
+            assert!(
+                edge > 0.98,
+                "excess blank margin at aspect {aspect}: {edge}"
+            );
             camera.rotate(-0.2, 0.5);
             assert!(camera.to_screen(center, aspect).length() < EPS);
             // Refitting must account for the changed orientation without resetting it.
@@ -362,7 +386,9 @@ mod tests {
             assert_eq!(camera.target, center);
             assert!(camera.distance.is_finite() && camera.distance > 0.0);
             assert!(camera.projection(1.0).is_finite());
-            let depth = (camera.projection(1.0) * camera.view()).project_point3(center).z;
+            let depth = (camera.projection(1.0) * camera.view())
+                .project_point3(center)
+                .z;
             assert!((0.0..=1.0).contains(&depth));
             camera.zoom(1e9);
             assert!(camera.projection(1.0).is_finite());
@@ -435,6 +461,28 @@ mod tests {
         camera.zoom(1e-9);
         assert!(camera.distance.is_finite());
         assert!(camera.projection(1.0).is_finite());
+    }
+
+    #[test]
+    fn parallel_view_has_depth_independent_size_and_parallel_picking_rays() {
+        let mut camera = OrbitCamera {
+            orthographic: true,
+            ..Default::default()
+        };
+        let points = [[-1., 0., -40.], [1., 0., 40.]];
+        camera.fit_atoms(Vec3::ZERO, &points, &[0.5; 2], 1.);
+        assert!(camera.distance < 10.);
+        let at = |z| camera.to_screen(Vec3::new(1., 0., z), 1.);
+        assert!(at(-40.).abs_diff_eq(at(40.), 1e-6));
+        let (a, dir) = camera.ray(at(-40.), 1.);
+        let (b, dir2) = camera.ray(-at(-40.), 1.);
+        assert!(dir.abs_diff_eq(dir2, 1e-6) && dir.abs_diff_eq(-Vec3::Z, 1e-5));
+        assert!((a.x - 1.).abs() < 1e-5 && (b.x + 1.).abs() < 1e-5);
+        camera.zoom(20.);
+        for point in points {
+            let ndc = (camera.projection(1.) * camera.view()).project_point3(Vec3::from(point));
+            assert!((0.0..1.0).contains(&ndc.z));
+        }
     }
 
     #[test]

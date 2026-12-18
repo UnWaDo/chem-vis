@@ -33,6 +33,8 @@ public class MainActivity extends NativeActivity {
     private static final int PICK_FILE = 1;
     private static final int PICK_FOLDER = 2;
     private static final int PICK_CUBE = 3;
+    private static final int SAVE_XYZ = 4;
+    private String pendingXyz;
     private int cubeGeneration;
     /** A larger tree is listed in part, so that the app stays usable. */
     private static final int MAX_FILES = 20000;
@@ -98,6 +100,23 @@ public class MainActivity extends NativeActivity {
     /** Called from Rust for the Open button. */
     public void pickFile() { pickDocument(PICK_FILE); }
 
+    public void saveXyz(String text) {
+        runOnUiThread(() -> {
+            if (pendingXyz != null) return;
+            pendingXyz = text;
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("chemical/x-xyz");
+            intent.putExtra(Intent.EXTRA_TITLE, "structure.xyz");
+            try {
+                startActivityForResult(intent, SAVE_XYZ);
+            } catch (Exception e) {
+                pendingXyz = null;
+                onFileFailed("Cannot save XYZ: " + e.getMessage());
+            }
+        });
+    }
+
     public void pickCube(String generation) {
         cubeGeneration = Integer.parseUnsignedInt(generation);
         pickDocument(PICK_CUBE);
@@ -146,6 +165,26 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == SAVE_XYZ) {
+            String text = pendingXyz;
+            pendingXyz = null;
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                if (text == null) {
+                    onFileFailed("XYZ export interrupted. Save the structure again.");
+                    return;
+                }
+                Uri uri = data.getData();
+                new Thread(() -> {
+                    try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                        if (out == null) throw new java.io.IOException("Cannot open document");
+                        out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    } catch (Exception e) {
+                        onFileFailed("Cannot save XYZ: " + e.getMessage());
+                    }
+                }).start();
+            }
+            return;
+        }
         if (result != RESULT_OK || data == null || data.getData() == null) {
             return;
         }

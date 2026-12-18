@@ -15,6 +15,7 @@ mod source;
 mod summary;
 mod text;
 mod volume;
+pub use volume::open_xtb_molden;
 mod xtc;
 mod xyz;
 
@@ -145,6 +146,11 @@ pub fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
         Some(format) => open_as(format, file),
         None => Err(ParseError::UnknownFormat),
     }
+}
+
+/// Read the original text of a report even when its coordinates live in a companion file.
+pub fn text_source(file: Box<dyn ReadSeek>) -> Box<dyn molviz_core::TextSource> {
+    source::share(file).1
 }
 
 fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {

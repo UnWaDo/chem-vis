@@ -39,6 +39,9 @@ fn android_main(app: AndroidApp) {
         }
     };
     let startup = Startup {
+        save_xyz: Some(Box::new(move |text| {
+            report(activity.call(c"saveXyz", c"(Ljava/lang/String;)V", &[text]));
+        })),
         pick_file: Some(Box::new(move || {
             report(activity.call(c"pickFile", c"()V", &[]));
         })),

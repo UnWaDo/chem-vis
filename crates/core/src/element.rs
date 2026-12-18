@@ -22,7 +22,7 @@ const fn e(symbol: &'static str, covalent: f32, vdw: f32, color: u32) -> Element
 }
 
 #[rustfmt::skip]
-static TABLE: [ElementData; 97] = [
+static TABLE: [ElementData; 119] = [
     e("X",  0.70, 1.50, 0xFF1493),
     e("H",  0.31, 1.20, 0xFFFFFF), e("He", 0.28, 1.40, 0xD9FFFF),
     e("Li", 1.28, 1.82, 0xCC80FF), e("Be", 0.96, 1.53, 0xC2FF00), e("B",  0.84, 1.92, 0xFFB5B5),
@@ -57,12 +57,22 @@ static TABLE: [ElementData; 97] = [
     e("Ra", 2.21, 2.00, 0x007D00), e("Ac", 2.15, 2.00, 0x70ABFA), e("Th", 2.06, 2.00, 0x00BAFF),
     e("Pa", 2.00, 2.00, 0x00A1FF), e("U",  1.96, 1.86, 0x008FFF), e("Np", 1.90, 2.00, 0x0080FF),
     e("Pu", 1.87, 2.00, 0x006BFF), e("Am", 1.80, 2.00, 0x545CF2), e("Cm", 1.69, 2.00, 0x785CE3),
+    // Bk–Og: estimated single-bond radii as used by mctc-lib (Pyykkö and Atsumi).
+    // Use the existing unknown-vdW fallback for these elements.
+    e("Bk", 1.51, 2.00, 0x8A4FE3), e("Cf", 1.51, 2.00, 0xA136D4), e("Es", 1.48, 2.00, 0xB31FD4),
+    e("Fm", 1.50, 2.00, 0xB31FBA), e("Md", 1.56, 2.00, 0xB30DA6), e("No", 1.58, 2.00, 0xBD0D87),
+    e("Lr", 1.45, 2.00, 0xC70066), e("Rf", 1.41, 2.00, 0xCC0059), e("Db", 1.34, 2.00, 0xD1004F),
+    e("Sg", 1.29, 2.00, 0xD90045), e("Bh", 1.27, 2.00, 0xE00038), e("Hs", 1.21, 2.00, 0xE6002E),
+    e("Mt", 1.16, 2.00, 0xEB0026), e("Ds", 1.15, 2.00, 0xD6575D), e("Rg", 1.09, 2.00, 0xCF8246),
+    e("Cn", 1.22, 2.00, 0xB98AA9), e("Nh", 1.36, 2.00, 0x998686), e("Fl", 1.43, 2.00, 0x616678),
+    e("Mc", 1.46, 2.00, 0x9260BD), e("Lv", 1.58, 2.00, 0xC68045), e("Ts", 1.48, 2.00, 0x84584A),
+    e("Og", 1.57, 2.00, 0x59B6DE),
 ];
 
 /// Standard atomic weights, abridged; for elements without stable isotopes, that of the longest
 /// lived one. In daltons, 0 for the unknown element.
 #[rustfmt::skip]
-static MASSES: [f32; 97] = [
+static MASSES: [f32; 119] = [
     0.0,
     1.008, 4.0026,
     6.94, 9.0122, 10.81, 12.011, 14.007, 15.999, 18.998, 20.180,
@@ -75,6 +85,9 @@ static MASSES: [f32; 97] = [
     164.93, 167.26, 168.93, 173.05, 174.97, 178.49, 180.95, 183.84, 186.21, 190.23, 192.22, 195.08,
     196.97, 200.59, 204.38, 207.2, 208.98, 209.0, 210.0, 222.0,
     223.0, 226.0, 227.0, 232.04, 231.04, 238.03, 237.0, 244.0, 243.0, 247.0,
+    // Representative mass numbers (CIAAW, radioactive elements).
+    247., 251., 252., 257., 258., 259., 266., 267., 268., 269., 270.,
+    271., 276., 282., 282., 285., 286., 291., 286., 293., 294., 295.,
 ];
 
 impl Element {
@@ -147,6 +160,12 @@ mod tests {
         assert_eq!(Element(26).symbol(), "Fe");
         assert_eq!(Element(79).symbol(), "Au");
         assert_eq!(Element(96).symbol(), "Cm");
+        assert_eq!(Element(118).symbol(), "Og");
+        for z in 1..=118 {
+            let e = Element::from_atomic_number(z).unwrap();
+            assert_eq!(Element::from_symbol(e.symbol()), Some(e));
+            assert!(e.mass() > 0. && e.covalent_radius() > 0.);
+        }
     }
 
     #[test]
@@ -162,7 +181,7 @@ mod tests {
 
     #[test]
     fn out_of_range_is_unknown() {
-        assert_eq!(Element::from_atomic_number(97), None);
+        assert_eq!(Element::from_atomic_number(119), None);
         assert_eq!(Element(200).symbol(), "X");
     }
 

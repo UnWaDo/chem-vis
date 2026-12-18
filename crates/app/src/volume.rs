@@ -45,7 +45,8 @@ impl Fields {
             .is_some_and(|&(source, _)| self.sources[source].is_cube())
     }
 }
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SurfaceStyle {
     pub positive: [u8; 3],
     pub negative: [u8; 3],

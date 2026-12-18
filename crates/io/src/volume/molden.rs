@@ -4,6 +4,10 @@ use super::{
 };
 use molviz_core::{CalcResult, Element};
 pub(super) fn parse(data: &str) -> Result<CalcResult> {
+    parse_impl(data, false)
+}
+
+pub(super) fn parse_impl(data: &str, from_xtb: bool) -> Result<CalcResult> {
     let mut sections = std::collections::HashMap::<String, Vec<&str>>::new();
     let mut name = String::new();
     let mut units = String::new();
@@ -24,8 +28,16 @@ pub(super) fn parse(data: &str) -> Result<CalcResult> {
             .iter()
             .any(|l| l.to_ascii_lowercase().contains("orca_2mkl"))
     });
+    let xtb = from_xtb
+        || sections.get("title").is_some_and(|lines| {
+            lines
+                .iter()
+                .any(|line| line.eq_ignore_ascii_case("Molviz xTB"))
+        });
     let build_shell = |center, l, pure, primitives: &[(f64, f64)]| {
-        if orca {
+        if xtb {
+            Shell::from_xtb(center, l, primitives)
+        } else if orca {
             Shell::from_orca(center, l, pure, primitives)
         } else {
             Shell::new(center, l, pure, false, primitives)
@@ -151,7 +163,7 @@ pub(super) fn parse(data: &str) -> Result<CalcResult> {
     if started {
         orbitals.push(current)
     }
-    if !orca && !orbitals.is_empty() {
+    if !orca && !xtb && !orbitals.is_empty() {
         super::orbitals::correct_legacy_cartesian(&shells, &mut orbitals);
     }
     let positions = centers
@@ -161,6 +173,10 @@ pub(super) fn parse(data: &str) -> Result<CalcResult> {
     geometry(
         elements,
         positions,
-        Box::new(Orbitals::new(shells, orbitals)?),
+        Box::new(if xtb {
+            Orbitals::from_xtb(shells, orbitals)?
+        } else {
+            Orbitals::new(shells, orbitals)?
+        }),
     )
 }

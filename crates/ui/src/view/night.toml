@@ -1,0 +1,28 @@
+version = 1
+style = "BallAndStick"
+labels = "None"
+show_cell = true
+show_arrows = false
+
+[appearance]
+background = [15, 23, 38]
+atom_scale = 1.12
+bond_scale = 0.72
+
+[appearance.lighting]
+direction = [-0.52, 0.54]
+ambient = 0.34
+gloss = 0.48
+
+[appearance.element_colors]
+C = [51, 179, 185]
+H = [224, 233, 245]
+O = [255, 99, 86]
+N = [87, 145, 255]
+S = [255, 201, 60]
+Fe = [240, 140, 66]
+
+[appearance.surface]
+positive = [100, 189, 255]
+negative = [255, 141, 77]
+opacity = 0.57

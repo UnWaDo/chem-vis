@@ -34,11 +34,46 @@ const ARROW_VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
 const ARROW_INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
     wgpu::vertex_attr_array![2 => Float32x3, 3 => Float32x3];
 
+/// The direction control projects the visible hemisphere onto the screen.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Lighting {
+    /// Screen coordinates of the light within a unit disk, with y pointing up.
+    pub direction: [f32; 2],
+    pub ambient: f32,
+    pub gloss: f32,
+}
+
+impl Default for Lighting {
+    fn default() -> Self {
+        Self {
+            direction: [-0.4, 0.6],
+            ambient: 0.28,
+            gloss: 0.3,
+        }
+    }
+}
+
+impl Lighting {
+    pub fn valid(self) -> bool {
+        let [x, y] = self.direction;
+        x * x + y * y <= 1.000_001
+            && (0.0..=1.0).contains(&self.ambient)
+            && (0.0..=1.0).contains(&self.gloss)
+    }
+
+    pub fn unit_vector(self) -> [f32; 3] {
+        let [x, y] = self.direction;
+        [x, y, (1. - x * x - y * y).max(0.).sqrt()]
+    }
+}
+
 /// How to draw a frame, beyond the scene itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderOptions {
     /// sRGB.
     pub background: [u8; 3],
+    pub lighting: Lighting,
     /// How far along the vibration the atoms are: they are drawn at r + displacement · mode.
     pub displacement: f32,
     /// The length of the arrow of the atom that moves most, in angstroms; `None` hides arrows.
@@ -51,6 +86,7 @@ impl RenderOptions {
     pub fn new(background: [u8; 3]) -> Self {
         Self {
             background,
+            lighting: Lighting::default(),
             displacement: 0.0,
             arrow_length: None,
             max_bond_length: None,
@@ -92,6 +128,7 @@ struct Uniforms {
     _padding: [f32; 2],
     arrow: [f32; 4],
     arrow_color: [f32; 4],
+    light: [f32; 4],
 }
 
 #[repr(C)]
@@ -615,6 +652,12 @@ impl SceneRenderer {
                 _padding: [0.0; 2],
                 arrow: arrow_shape(options.arrow_length.unwrap_or(0.0)),
                 arrow_color: ARROW_COLOR,
+                light: [
+                    options.lighting.direction[0],
+                    options.lighting.direction[1],
+                    options.lighting.ambient,
+                    options.lighting.gloss,
+                ],
             }),
         );
 

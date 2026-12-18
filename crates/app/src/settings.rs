@@ -29,6 +29,9 @@ pub struct Settings {
     pub recent_projects: Vec<String>,
     /// Named type maps, as type number → element symbol.
     pub type_presets: BTreeMap<String, BTreeMap<String, String>>,
+    /// Each view is a self-contained, separately versioned TOML document.
+    pub view_presets: BTreeMap<String, String>,
+    pub default_view: Option<String>,
     /// Choices of the interface, such as units, by name.
     pub preferences: BTreeMap<String, String>,
 }

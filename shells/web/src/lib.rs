@@ -25,7 +25,13 @@ pub async fn start(
     connect: Function,
     download: Function,
 ) -> Result<(), JsValue> {
+    let xyz_download = download.clone();
     let startup = Startup {
+        save_xyz: Some(Box::new(move |text| {
+            if let Err(error) = xyz_download.call2(&JsValue::UNDEFINED, &text.into(), &"structure.xyz".into()) {
+                report(error);
+            }
+        })),
         pick_file: Some(Box::new(move || picker.click())),
         pick_cube: Some(Box::new(move |generation| {
             if let Err(err) = pick_cube.call1(&JsValue::UNDEFINED, &JsValue::from(generation)) {

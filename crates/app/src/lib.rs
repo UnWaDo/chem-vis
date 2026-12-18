@@ -3,9 +3,15 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 pub mod settings;
+pub mod view;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub mod calculation;
+pub use view::{Appearance, ViewPreset};
 mod color_scale;
 pub use color_scale::{AutoFit, ColorScale, MapStyle, SurfaceValues};
 mod surface;
+mod editor;
+pub use editor::{EditSides, Fragment, StructureEditor};
 mod volume;
 pub use volume::{VolumeOptions, SurfaceStyle};
 
@@ -51,7 +57,7 @@ pub const DEFAULT_AMPLITUDE: f32 = 0.35;
 /// One period of the vibration on screen, in seconds; real ones are femtoseconds.
 pub const DEFAULT_PERIOD: f64 = 1.2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum AtomStyle {
     #[default]
     BallAndStick,
@@ -128,7 +134,7 @@ impl AtomStyle {
 }
 
 /// Text next to each atom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Labels {
     #[default]
     None,
@@ -200,6 +206,8 @@ struct Molecule {
     source: Option<Box<dyn TextSource>>,
     /// Whether the bonds are the file's own, which a change of types leaves alone.
     bonds_from_file: bool,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    calculation: Option<calculation::Document>,
 }
 
 /// A folder or an archive of data sets, with settings of its own.
@@ -235,6 +243,7 @@ impl Project {
 struct Fitted {
     camera: OrbitCamera,
     aspect: f32,
+    vibration: Option<(usize, f32)>,
 }
 
 /// What the renderer has yet to learn about.
@@ -268,6 +277,7 @@ pub struct Viewer {
     /// Find bonds again whenever the geometry changes, as for a scan that breaks bonds.
     auto_rebond: bool,
     style: AtomStyle,
+    appearance: Appearance,
     molecule: Option<Molecule>,
     volume_display: volume::Display,
     surface_bounds: Vec<[f32; 3]>,
@@ -303,6 +313,7 @@ impl Viewer {
             colors: Vec::new(),
             auto_rebond: false,
             style: AtomStyle::default(),
+            appearance: Appearance::default(),
             molecule: None,
             volume_display: Default::default(),
             surface_bounds: vec![],
@@ -320,11 +331,34 @@ impl Viewer {
         self.open("benzene", Box::new(Cursor::new(DEMO.as_bytes())));
     }
 
+    /// Exchange two documents, leaving storage, preferences and named views with
+    /// the active viewer. The suspended scene will be uploaded again on return.
+    pub fn exchange_document(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
+        std::mem::swap(&mut self.storage, &mut other.storage);
+        std::mem::swap(&mut self.settings, &mut other.settings);
+        self.refresh_scene();
+    }
+
+    /// Keep the presentation of a related structure while fitting the new geometry.
+    pub fn inherit_view(&mut self, from: &Self) {
+        self.apply_view(&from.capture_view(false));
+        self.camera.rotation = from.camera.rotation;
+        self.amplitude = from.amplitude;
+        self.period = from.period;
+        self.auto_rebond = from.auto_rebond;
+        if self.labels == Labels::Charges && self.charge_sets().is_empty() {
+            self.labels = Labels::None;
+        }
+        self.reset_view();
+    }
+
     /// Keeps settings, recent files and project indexes in `dir` from now on.
     pub fn use_storage(&mut self, dir: impl Into<PathBuf>) {
         let storage = Storage::new(dir);
         self.settings = storage.settings();
         self.storage = Some(storage);
+        self.restore_default_view();
     }
 
     fn save_settings(&mut self) {
@@ -615,6 +649,8 @@ impl Viewer {
                 volume: result.volume.map(|v| volume::Fields::new(name, v)),
                 name: name.to_owned(),
                 bonds_from_file: !result.topology.bonds.is_empty(),
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                calculation: None,
                 topology: result.topology,
                 trajectory: result.trajectory,
                 energies: result.energies,
@@ -643,6 +679,9 @@ impl Viewer {
                 self.measurements.clear();
                 self.selection.clear();
                 self.volume_display.reset(molecule.volume.as_ref());
+                if let Some(style) = self.appearance.surface {
+                    self.volume_display.options.style = style;
+                }
                 self.molecule = Some(molecule);
                 self.error = None;
                 self.stale = Stale::Scene;
@@ -661,6 +700,10 @@ impl Viewer {
     }
 
     fn fields(&self) -> Option<&volume::Fields> {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        if self.calculation_view().is_some_and(|view| view != calculation::ResultView::Orbitals) {
+            return None;
+        }
         self.molecule.as_ref()?.volume.as_ref()
     }
     pub fn volume_fields(&self) -> &[String] {
@@ -682,7 +725,17 @@ impl Viewer {
         self.volume_display.outside
     }
     pub fn set_volume_options(&mut self, options: VolumeOptions) {
+        let old = self.volume_options();
+        let geometry_changed = old.field != options.field
+            || old.level != options.level
+            || old.visible != options.visible;
+        if geometry_changed && self.fitted.as_ref().is_some_and(|f| f.camera == self.camera) {
+            self.fit_pending = true;
+        }
         self.volume_display.configure(options);
+        if self.volume_options().style != old.style {
+            self.appearance.surface = Some(self.volume_options().style);
+        }
     }
     pub fn can_hold_surface(&self) -> bool {
         self.volume_display.can_hold()
@@ -726,6 +779,12 @@ impl Viewer {
         }
         self.volume_display.dirty = false;
         self.surface_bounds.clear();
+        // Suppress held surfaces too when leaving the orbital view. The cached
+        // fields, isovalues and maps remain available when the user returns.
+        if self.fields().is_none() {
+            renderer.set_surface(device, &[]);
+            return;
+        }
         let ok = if let Some(fields) = self.molecule.as_ref().and_then(|m| m.volume.as_ref()) {
             match self.volume_display.update(fields) {
                 Ok(()) => true,
@@ -984,6 +1043,10 @@ impl Viewer {
         self.mode().is_some() && self.amplitude > 0.0
     }
 
+    fn vibration_extent(&self) -> f32 {
+        self.amplitude + if self.show_arrows { ARROW_LENGTH } else { 0.0 }
+    }
+
     fn displacement(&self, time: f64) -> f32 {
         if self.mode().is_none() {
             return 0.0;
@@ -1014,7 +1077,8 @@ impl Viewer {
     pub fn render_options(&self, time: f64, background: [u8; 3]) -> RenderOptions {
         let showing_mode = self.mode().is_some();
         RenderOptions {
-            background: self.style.background().unwrap_or(background),
+            background: self.background().unwrap_or(background),
+            lighting: self.appearance.lighting,
             displacement: self.displacement(time),
             arrow_length: (showing_mode && self.show_arrows).then_some(ARROW_LENGTH),
             // A bond across the cell joins an atom to a wrapped neighbour; no bond is this long.
@@ -1052,7 +1116,12 @@ impl Viewer {
 
     /// Partial charges by scheme, those of a force field last.
     pub fn charge_sets(&self) -> &[ChargeSet] {
-        self.molecule.as_ref().map_or(&[], |m| m.charges.as_slice())
+        let Some(molecule) = &self.molecule else { return &[] };
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        if molecule.calculation.as_ref().is_some_and(|c| c.final_frame != molecule.frame) {
+            return &[];
+        }
+        &molecule.charges
     }
 
     pub fn coloring(&self) -> Coloring {
@@ -1177,6 +1246,10 @@ impl Viewer {
 
     fn geometry_changed(&mut self) {
         self.stale = self.stale.max(Stale::Positions);
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        if self.calculation().is_some() && matches!(self.coloring, Coloring::Charge(_)) {
+            self.stale = Stale::Scene;
+        }
         if self.auto_rebond {
             self.rebond();
         }
@@ -1195,21 +1268,22 @@ impl Viewer {
     /// The atom a ray hits first, by the spheres as drawn.
     pub fn pick(&self, origin: Vec3, direction: Vec3) -> Option<usize> {
         let molecule = self.molecule.as_ref()?;
-        molecule
-            .positions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &p)| {
-                // Small atoms get a margin, so that a finger can hit them.
-                let radius = self.radii.get(i).copied().unwrap_or(0.3).max(0.25);
-                let to = Vec3::from(p) - origin;
-                let along = to.dot(direction);
-                let miss2 = to.length_squared() - along * along;
-                (along > 0.0 && miss2 <= radius * radius)
-                    .then(|| (i, along - (radius * radius - miss2).sqrt()))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
+        pick_atom(&molecule.positions, &self.radii, origin, direction)
+    }
+
+    /// Follow the displayed displacement, leaving measurements on the reference geometry.
+    pub fn pick_at(&self, time: f64, origin: Vec3, direction: Vec3) -> Option<usize> {
+        if self.is_animating() {
+            pick_atom(&self.displayed_positions(time), &self.radii, origin, direction)
+        } else {
+            self.pick(origin, direction)
+        }
+    }
+
+    /// Restore the viewer after another document used the same GPU renderer.
+    pub fn refresh_scene(&mut self) {
+        self.stale = Stale::Scene;
+        self.volume_display.dirty = true;
     }
 
     /// Adds a clicked atom to the selection. Clicking a selected atom takes it out; a fifth
@@ -1327,13 +1401,13 @@ impl Viewer {
             (Stale::Scene, Some(molecule)) => {
                 let charges = match self.coloring {
                     Coloring::Charge(set) => {
-                        molecule.charges.get(set).map(|s| s.charges.as_slice())
+                        self.charge_sets().get(set).map(|s| s.charges.as_slice())
                     }
                     Coloring::Element => None,
                 };
-                let (radii, colors, bonds) = style_atoms(self.style, &molecule.topology, charges);
+                let (radii, colors, bonds) = self.styled_atoms(&molecule.topology, charges);
+                let radius = self.style.bond_radius() * self.appearance.bond_scale;
                 let bond_radii: Vec<f32> = if self.style.shows_bond_orders() {
-                    let radius = self.style.bond_radius();
                     bond_orders(&molecule.topology.elements, &molecule.positions, bonds)
                         .into_iter()
                         .map(|order| radius * gaussview_thickness(order))
@@ -1348,8 +1422,8 @@ impl Viewer {
                         radii: &radii,
                         colors: &colors,
                         bonds,
-                        bond_radius: self.style.bond_radius(),
-                        bond_color: self.style.bond_color(),
+                        bond_radius: radius,
+                        bond_color: self.bond_color(),
                         bond_radii: &bond_radii,
                     },
                 );
@@ -1359,6 +1433,7 @@ impl Viewer {
             (Stale::Positions, Some(molecule)) => {
                 renderer.update_positions(queue, &molecule.positions);
             }
+            (Stale::Scene, None) => renderer.set_scene(device, SceneData::default()),
             _ => {}
         }
         if let Some(molecule) = &self.molecule
@@ -1367,7 +1442,7 @@ impl Viewer {
             let followed_fit = self.fitted.as_ref().is_some_and(|f| f.camera == self.camera);
             let mut radii = self.radii.clone();
             if let Some((_, mode)) = &molecule.mode {
-                let extent = self.amplitude + if self.show_arrows { ARROW_LENGTH } else { 0.0 };
+                let extent = self.vibration_extent();
                 for (radius, displacement) in radii.iter_mut().zip(mode) {
                     *radius += Vec3::from(*displacement).length() * extent;
                 }
@@ -1401,21 +1476,22 @@ impl Viewer {
     /// Fits the view when asked to, and again when the viewport changes shape (a phone turned, a
     /// window resized) as long as the user has not moved the camera since.
     fn update_camera(&mut self, aspect: f32) {
-        let reshaped = self
-            .fitted
-            .as_ref()
-            .is_some_and(|fitted| fitted.camera == self.camera && fitted.aspect != aspect);
+        let vibration = self.mode().map(|mode| (mode, self.vibration_extent()));
+        let reshaped = self.fitted.as_ref().is_some_and(|fitted| {
+            fitted.camera == self.camera
+                && (fitted.aspect != aspect || fitted.vibration != vibration)
+        });
         if let (true, Some(molecule)) = (self.fit_pending || reshaped, &self.molecule) {
             let center = if molecule.positions.is_empty() && !self.surface_bounds.is_empty() {
                 (Vec3::from(self.surface_bounds[0]) + Vec3::from(self.surface_bounds[7])) * 0.5
             } else {
                 center_of_mass(&molecule.positions, &molecule.topology)
             };
-            let (mut radii, _, _) = style_atoms(self.style, &molecule.topology, None);
+            let (mut radii, _, _) = self.styled_atoms(&molecule.topology, None);
             // Reserve the animation's full swing when fitting a selected normal mode.
             if let Some((_, mode)) = &molecule.mode {
                 for (radius, displacement) in radii.iter_mut().zip(mode) {
-                    *radius += Vec3::from(*displacement).length() * self.amplitude;
+                    *radius += Vec3::from(*displacement).length() * self.vibration_extent();
                 }
             }
             if self.surface_bounds.is_empty() {
@@ -1427,13 +1503,44 @@ impl Viewer {
                 radii.resize(points.len(), 0.);
                 self.camera.fit_atoms(center, &points, &radii, aspect);
             }
+            // Leave room for labels and a visible border around the fitted spheres.
+            self.camera.distance *= 1.08;
             self.fit_pending = false;
             self.fitted = Some(Fitted {
                 camera: self.camera.clone(),
                 aspect,
+                vibration,
             });
         }
     }
+}
+
+fn pick_atom<P: Copy + Into<Vec3>>(
+    positions: &[P],
+    radii: &[f32],
+    origin: Vec3,
+    direction: Vec3,
+) -> Option<usize> {
+    let direction = direction.try_normalize()?;
+    positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| {
+            let radius = radii.get(i).copied().unwrap_or(0.3);
+            let to = p.into() - origin;
+            let along = to.dot(direction);
+            let miss2 = to.cross(direction).length_squared();
+            // The picking margin on a thin stick must never hide an actual sphere behind it.
+            let margin = miss2 > radius * radius;
+            let effective = if margin { 0.25 } else { radius };
+            if miss2 > effective * effective {
+                return None;
+            }
+            let half = (effective * effective - miss2).sqrt();
+            (along + half >= 0.0).then_some((margin, (along - half).max(0.0), i))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+        .map(|(_, _, i)| i)
 }
 
 /// The distance of two points, the angle at the middle of three, or the dihedral of four.
@@ -1575,6 +1682,10 @@ fn gaussview_color(element: Element) -> [u8; 3] {
 
 /// Mass-weighted pivot using elemental weights; centroid if all elements are unknown.
 fn center_of_mass(positions: &[[f32; 3]], topology: &Topology) -> Vec3 {
+    mass_center(positions, &topology.elements)
+}
+
+fn mass_center(positions: &[[f32; 3]], elements: &[Element]) -> Vec3 {
     let mut weighted = glam::DVec3::ZERO;
     let mut total = 0.0_f64;
     let mut centroid = glam::DVec3::ZERO;
@@ -1584,7 +1695,7 @@ fn center_of_mass(positions: &[[f32; 3]], topology: &Topology) -> Vec3 {
         if !position.is_finite() {
             continue;
         }
-        let mass = topology.elements.get(i).map_or(0.0, |e| e.mass()) as f64;
+        let mass = elements.get(i).map_or(0.0, |e| e.mass()) as f64;
         weighted += position * mass;
         total += mass;
         centroid += position;
@@ -1942,6 +2053,36 @@ C 4 2.8 0
         let from_front = viewer.pick(Vec3::new(0.0, 0.0, 10.0), -Vec3::Z);
         assert_eq!(from_front, Some(1));
         assert_eq!(viewer.pick(Vec3::new(5.0, 0.0, 10.0), -Vec3::Z), None);
+    }
+
+    #[test]
+    fn a_thin_atoms_hit_margin_does_not_cover_a_visible_sphere() {
+        let ray = Vec3::new(0.0, 0.0, 5.0);
+        let atoms = [Vec3::new(0.19, 0., 2.), Vec3::ZERO];
+        assert_eq!(pick_atom(&atoms, &[0.1, 0.6], ray, -Vec3::Z), Some(1));
+        assert_eq!(pick_atom(&atoms, &[0.4, 0.6], ray, -Vec3::Z), Some(0));
+        assert_eq!(pick_atom(&atoms[..1], &[0.1], ray, -Vec3::Z), Some(0));
+    }
+
+    #[test]
+    fn a_fitted_view_tracks_the_mode_and_vectors_until_the_camera_moves() {
+        let mut v = with_sections();
+        v.set_section(2);
+        v.set_mode(Some(0));
+        v.amplitude = 0.8;
+        v.update_camera(1.);
+        let initial = v.camera.distance;
+        v.show_arrows = true;
+        v.update_camera(1.);
+        assert!(v.camera.distance > initial);
+        v.camera.zoom(1.3);
+        let manual = v.camera.distance;
+        v.show_arrows = false;
+        v.update_camera(1.);
+        assert_eq!(v.camera.distance, manual);
+        let time = v.period / 4.;
+        let ray = v.displayed_positions(time)[0] + Vec3::Z * 5.;
+        assert_eq!(v.pick_at(time, ray, -Vec3::Z), Some(0));
     }
 
     #[test]

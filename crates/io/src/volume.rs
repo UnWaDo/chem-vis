@@ -10,6 +10,11 @@ use std::{borrow::Cow, io::Read};
 
 const BOHR: f64 = 0.529177210903;
 type Result<T> = std::result::Result<T, String>;
+/// xTB writes normalized primitives but leaves its Molden title blank.
+pub fn open_xtb_molden(data: &str) -> std::result::Result<CalcResult, ParseError> {
+    molden::parse_impl(data, true).map_err(ParseError::Data)
+}
+
 pub fn detect(text: &str) -> Option<Format> {
     if text
         .trim_start()

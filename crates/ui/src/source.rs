@@ -88,8 +88,7 @@ impl SourceView {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<(u64, u64)> {
         let mut requested = None;
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Source");
-            if ui.button("Molecule").clicked() {
+            if ui.add(super::Icon::OpenViewer.button("Molecule")).on_hover_text("Return to molecule").clicked() {
                 self.visible = false;
             }
             if let Some(page) = &self.page {

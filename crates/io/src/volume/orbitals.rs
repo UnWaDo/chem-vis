@@ -123,6 +123,16 @@ impl Shell {
             cartesian_scales,
         })
     }
+    // xTB's printmold writes normalized Cartesian primitive coefficients
+    // for the pure powers (xx, yy, zz). The component polynomials already
+    // divide those by sqrt((2l-1)!!), so cancel that factor here.
+    pub fn from_xtb(center: [f64; 3], l: usize, primitives: &[(f64, f64)]) -> Result<Self> {
+        let mut shell = Self::new(center, l, false, false, primitives)?;
+        for ((_, weight), &(_, printed)) in shell.primitives.iter_mut().zip(primitives) {
+            *weight = printed * odd(l).sqrt();
+        }
+        Ok(shell)
+    }
     // orca_2mkl includes primitive normalization in the printed contractions.
     pub fn from_orca(
         center: [f64; 3],
@@ -233,6 +243,42 @@ pub(super) fn correct_legacy_cartesian(shells: &[Shell], orbitals: &mut [Orbital
     }
 }
 impl Orbitals {
+    pub fn from_xtb(shells: Vec<Shell>, orbitals: Vec<Orbital>) -> Result<Self> {
+        let mut source = Self::new(shells, orbitals)?;
+        // Electronic smearing can leave tiny occupations on virtual orbitals.
+        let homo = source
+            .orbitals
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.occupation >= 0.5)
+            .max_by(|a, b| a.1.energy.total_cmp(&b.1.energy))
+            .map(|(i, _)| i);
+        let lumo = source
+            .orbitals
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.occupation < 0.5)
+            .min_by(|a, b| a.1.energy.total_cmp(&b.1.energy))
+            .map(|(i, _)| i);
+        source.homo = homo.unwrap_or(0);
+        for (i, (label, o)) in source.labels.iter_mut().zip(&source.orbitals).enumerate() {
+            let prefix = if Some(i) == homo {
+                "HOMO"
+            } else if Some(i) == lumo {
+                "LUMO"
+            } else {
+                "MO"
+            };
+            *label = format!(
+                "{prefix} {}   {:.3} eV   occ {:.2}",
+                i + 1,
+                o.energy * 27.211_386_246,
+                o.occupation
+            );
+        }
+        Ok(source)
+    }
+
     pub fn new(shells: Vec<Shell>, orbitals: Vec<Orbital>) -> Result<Self> {
         let n: usize = shells.iter().map(Shell::width).sum();
         if n == 0 || orbitals.is_empty() || orbitals.iter().any(|o| o.coefficients.len() != n) {
@@ -252,10 +298,7 @@ impl Orbitals {
                 *number += 1;
                 format!(
                     "{} {}   {:.4} Eh   occ {:.2}",
-                    o.spin,
-                    number,
-                    o.energy,
-                    o.occupation
+                    o.spin, number, o.energy, o.occupation
                 )
             })
             .collect();

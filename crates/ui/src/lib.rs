@@ -2,12 +2,22 @@
 //! core.
 
 mod auxiliary;
+#[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+mod calculation;
+#[cfg(all(test,not(any(target_arch = "wasm32",target_os = "android"))))]
+mod desktop_test;
 mod color_scale;
+mod editor;
+mod icons;
+use icons::{Icon, drop_button};
 mod inbox;
+mod navigation;
 mod plots;
 mod source;
 mod units;
 mod widgets;
+mod view;
+pub use view::{ExportView, ImportView};
 
 use std::path::PathBuf;
 
@@ -57,6 +67,9 @@ pub type BrowserConnect = Box<dyn FnMut(&str, &str, &str, &str)>;
 #[cfg(target_arch = "wasm32")]
 pub type DownloadSettings = Box<dyn FnMut(&str)>;
 
+/// The platform's XYZ file dialog or download. Receives the complete draft as text.
+pub type SaveXyz = Box<dyn FnMut(&str)>;
+
 /// What the platform shell provides.
 #[derive(Default)]
 pub struct Startup {
@@ -65,6 +78,11 @@ pub struct Startup {
     /// Shows a file picker, on platforms that have one. What is picked arrives in `inbox`, at
     /// once or later.
     pub pick_file: Option<Box<dyn FnMut()>>,
+    pub save_xyz: Option<SaveXyz>,
+    pub import_view: Option<ImportView>,
+    pub export_view: Option<ExportView>,
+    #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+    pub output_folder: Option<Box<dyn FnMut() -> Option<PathBuf>>>,
     pub pick_cube: Option<Box<dyn FnMut(u32)>>,
     /// Shows a folder picker, for a project; what is picked arrives in `inbox`.
     pub pick_folder: Option<Box<dyn FnMut()>>,
@@ -125,6 +143,12 @@ struct Player {
 
 pub struct MolvizApp {
     viewer: Viewer,
+    editor: Option<editor::EditorPane>,
+    navigation: navigation::Navigation,
+    view_panel: view::ViewPanel,
+    #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+    calculation: calculation::CalculationPanel,
+    save_xyz: Option<SaveXyz>,
     renderer: SceneRenderer,
     #[cfg(not(target_arch = "wasm32"))]
     github_icon: egui::TextureHandle,
@@ -241,6 +265,12 @@ impl MolvizApp {
             .unwrap_or(DEFAULT_RATE);
         let mut app = Self {
             viewer,
+            editor: None,
+            navigation: navigation::Navigation::default(),
+            view_panel: view::ViewPanel::from_startup(startup.import_view, startup.export_view),
+            #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+            calculation: calculation::CalculationPanel::new(startup.output_folder),
+            save_xyz: startup.save_xyz,
             renderer: SceneRenderer::new(&render_state.adapter, &render_state.device),
             #[cfg(not(target_arch = "wasm32"))]
             github_icon: {
@@ -318,17 +348,14 @@ impl MolvizApp {
                 }
                 Incoming::Bytes { name, key, bytes } => {
                     self.busy = None;
-                    self.viewer.open_named_file(&name, &key, bytes);
-                    self.after_open();
+                    self.open_incoming_document(|v| v.open_named_file(&name, &key, bytes));
                 }
                 Incoming::Open(path) => {
-                    self.viewer.open_local(&path);
-                    self.after_open();
+                    self.open_incoming_document(|v| v.open_local(&path));
                 }
                 Incoming::Project { name, key, vfs } => {
                     self.busy = None;
-                    self.viewer.open_project(&name, &key, vfs, None);
-                    self.after_open();
+                    self.open_incoming_document(|v| v.open_project(&name, &key, vfs, None));
                 }
                 Incoming::PasteLink(text) => {
                     if let Some(form) = &mut self.link_form {
@@ -349,6 +376,20 @@ impl MolvizApp {
 
     /// A file or project was opened: show its sections, or its files if no file is open.
     fn after_open(&mut self) {
+        if self.viewer.error.is_some() {
+            return;
+        }
+        self.navigation.external_document();
+        self.reset_document_ui();
+    }
+
+    fn reset_document_ui(&mut self) {
+        self.drawer = false;
+        self.spectrum = false;
+        self.uv_spectrum = false;
+        self.plot_window = false;
+        self.atom_types = false;
+        self.view_panel.new_document();
         self.document_generation = self.document_generation.wrapping_add(1);
         self.player.playing = false;
         self.series_choice = 0;
@@ -365,6 +406,10 @@ impl MolvizApp {
             self.side_panel = true;
             // Nothing to look at yet: the files to choose from.
             self.drawer = self.viewer.opened_path().is_none();
+        } else {
+            self.side_panel = !self.viewer.sections().is_empty()
+                || !self.viewer.summary().is_empty()
+                || !self.viewer.volume_fields().is_empty();
         }
     }
 
@@ -372,7 +417,7 @@ impl MolvizApp {
     fn open_menu(&mut self, ui: &mut egui::Ui) {
         if let Some(pick) = self.pick_file.as_mut()
             && ui
-                .button("File…")
+                .add(Icon::File.button("File…"))
                 .on_hover_text("A file, or a zip or tar archive as a project")
                 .clicked()
         {
@@ -381,7 +426,7 @@ impl MolvizApp {
         }
         if let Some(pick) = self.pick_folder.as_mut()
             && ui
-                .button("Folder…")
+                .add(Icon::Folder.button("Folder…"))
                 .on_hover_text("A folder as a project")
                 .clicked()
         {
@@ -389,12 +434,16 @@ impl MolvizApp {
             pick();
         }
         if ui
-            .button("Link…")
+            .add(Icon::Link.button("Link…"))
             .on_hover_text("A Nextcloud public link or a WebDAV folder")
             .clicked()
         {
             ui.close();
             self.link_form = Some(LinkForm::default());
+        }
+        if ui.add(Icon::Build.button("New structure")).clicked() {
+            self.start_editor(true);
+            ui.close();
         }
         ui.separator();
         self.recent_menu(ui);
@@ -550,29 +599,82 @@ impl MolvizApp {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, sections: SectionsAccess) {
+        use egui::containers::menu::MenuButton;
+        let reserve = if cfg!(target_arch = "wasm32") && !self.touch { 42. } else { 0. };
+        let available = ui.available_width() - reserve;
+        let back_label = available >= 635.;
+        let back_width = if !self.navigation.can_go_back() { 0. } else if back_label { 72. } else { 38. };
+        let width = available - back_width;
+        let labels = width >= 545.;
+        let small = width < 360.;
         let summary = self.viewer.name().map(|name| {
-            format!(
-                "{name}: {} atoms, {} bonds",
-                self.viewer.num_atoms(),
-                self.viewer.num_bonds()
-            )
+            format!("{name}  ·  {} atoms  ·  {} bonds", self.viewer.num_atoms(), self.viewer.num_bonds())
         });
-        // A phone has room for half of it in a row, and for the summary in a row of its own.
-        if self.touch {
-            centered(ui, "toolbar", |ui| self.file_buttons(ui, sections));
-            centered(ui, "toolbar 2", |ui| self.view_buttons(ui));
-        } else {
-            centered(ui, "toolbar", |ui| {
-                self.file_buttons(ui, sections);
-                self.view_buttons(ui);
-                if let Some(summary) = &summary {
-                    ui.label(summary);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = if self.touch { 36. } else { 29. };
+            ui.spacing_mut().button_padding = vec2(if small { 4. } else { 7. }, 4.);
+            ui.spacing_mut().item_spacing.x = if small { 3. } else { 5. };
+            self.navigation.back_button(ui, back_label);
+            match sections {
+                SectionsAccess::PanelToggle => {
+                    if ui.add(Icon::Panel.tab("", self.side_panel))
+                        .accessible_name("Panel").on_hover_text("Sections, files and results").clicked() {
+                        self.side_panel = !self.side_panel;
+                    }
                 }
-            });
-        }
+                SectionsAccess::Drawer => {
+                    let panel = if self.has_result_panel() && width >= 380. { "xTB" } else { "" };
+                    if ui.add(Icon::Panel.button(panel)).accessible_name("Panel")
+                        .on_hover_text("Sections, files and results").clicked() {
+                        self.drawer = true;
+                    }
+                }
+                SectionsAccess::None => {}
+            }
+            let open = if small { Icon::Folder.button("") } else { Icon::Folder.menu("Open") };
+            MenuButton::from_button(open).ui(ui, |ui| self.open_menu(ui)).0
+                .accessible_name("Open").on_hover_text("Open or create a structure");
+            if width >= 690. {
+                let mut style = self.viewer.style();
+                egui::ComboBox::from_id_salt("style").width(124.)
+                    .selected_text(style.label()).show_ui(ui, |ui| {
+                        for option in AtomStyle::ALL {
+                            ui.selectable_value(&mut style, option, option.label());
+                        }
+                    });
+                self.viewer.set_style(style);
+            }
+            let view = Icon::View.tab(if width >= 300. { "View" } else { "" }, self.view_panel.open && !self.source.visible);
+            if ui.add(view).accessible_name("View").on_hover_text("Style, colors, camera and saved views").clicked() {
+                self.view_panel.open = !self.view_panel.open || self.source.visible;
+                self.source.visible = false;
+            }
+            if Icon::Fit.action(ui, "Fit to window (Space)").clicked() {
+                self.viewer.reset_view();
+            }
+            if width >= 420. {
+                ui.separator();
+            }
+            let edit = Icon::Edit.button(if labels { "Edit" } else { "" });
+            if ui.add_enabled(self.viewer.num_atoms() > 0, edit)
+                .accessible_name("Edit").on_hover_text("Edit structure").clicked() {
+                self.start_editor(false);
+            }
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            self.calculate_button(ui, labels);
+            let tools = if labels { Icon::Tools.menu("Tools") } else { Icon::Tools.button("") };
+            MenuButton::from_button(tools).ui(ui, |ui| self.tools_menu(ui)).0
+                .accessible_name("Tools").on_hover_text("Measurements, spectra and source");
+            if width >= 810. && let Some(summary) = &summary {
+                ui.add_space(5.);
+                let size = [(ui.available_width()-reserve).max(0.), ui.spacing().interact_size.y];
+                ui.add_sized(size, egui::Label::new(egui::RichText::new(summary).weak()).truncate())
+                    .on_hover_text(summary);
+            }
+        });
         ui.vertical_centered(|ui| {
-            if let (true, Some(summary)) = (self.touch, &summary) {
-                ui.label(summary);
+            if width < 810. && let Some(summary) = &summary {
+                ui.add(egui::Label::new(egui::RichText::new(summary).small().weak()).truncate());
             }
             if let Some(busy) = &self.busy {
                 centered(ui, "busy", |ui| {
@@ -586,94 +688,24 @@ impl MolvizApp {
         });
     }
 
-    /// The way to the sections, opening a file and the style.
-    fn file_buttons(&mut self, ui: &mut egui::Ui, sections: SectionsAccess) {
-        match sections {
-            SectionsAccess::PanelToggle => {
-                ui.toggle_value(&mut self.side_panel, "Panel")
-                    .on_hover_text("Sections and modes at the side");
-            }
-            SectionsAccess::Drawer => {
-                let label = if self.viewer.project().is_some() {
-                    "Files"
-                } else {
-                    "Sections"
-                };
-                if ui.button(label).clicked() {
-                    self.drawer = true;
-                }
-            }
-            SectionsAccess::None => {}
-        }
-        ui.menu_button("Open", |ui| self.open_menu(ui));
-        let mut style = self.viewer.style();
-        egui::ComboBox::from_id_salt("style")
-            .selected_text(style.label())
-            .show_ui(ui, |ui| {
-                for option in AtomStyle::ALL {
-                    ui.selectable_value(&mut style, option, option.label());
-                }
-            });
-        self.viewer.set_style(style);
-    }
-
-    fn view_buttons(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Fit").on_hover_text("Space").clicked() {
-            self.viewer.reset_view();
-        }
-        ui.menu_button("View", |ui| self.view_menu(ui));
-        ui.menu_button("Tools", |ui| self.tools_menu(ui));
-    }
-
-    /// Choosing the labels shown takes the old ones away; choosing them again hides them.
-    fn view_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.add_enabled(self.viewer.has_source(), egui::Button::selectable(self.source.visible, "Source")).clicked() {
-            self.source.visible = !self.source.visible;
-            self.player.playing = false;
-            if self.source.visible && self.source.page.is_none() {
-                self.load_source(1, 1);
-            }
-            ui.close();
-        }
-        ui.separator();
-        let has_charges = !self.viewer.charge_sets().is_empty();
-        for choice in Labels::CHOICES {
-            if choice == Labels::Charges && !has_charges {
-                continue;
-            }
-            let on = self.viewer.labels == choice;
-            if ui.selectable_label(on, choice.label()).clicked() {
-                self.viewer.labels = if on { Labels::None } else { choice };
-                ui.close();
-            }
-        }
-        if self.viewer.cell().is_some() {
-            ui.separator();
-            ui.checkbox(&mut self.viewer.show_cell, "Cell");
-        }
-        let schemes: Vec<String> = self
-            .viewer
-            .charge_sets()
-            .iter()
-            .map(|s| s.scheme.clone())
-            .collect();
-        if !schemes.is_empty() {
-            ui.separator();
-            ui.weak("Color by");
-            let mut coloring = self.viewer.coloring();
-            ui.selectable_value(&mut coloring, Coloring::Element, "Element");
-            for (index, scheme) in schemes.iter().enumerate() {
-                ui.selectable_value(
-                    &mut coloring,
-                    Coloring::Charge(index),
-                    format!("{scheme} charges"),
-                );
-            }
-            self.viewer.set_coloring(coloring);
+    fn toggle_source(&mut self) {
+        self.source.visible = !self.source.visible;
+        self.player.playing = false;
+        if self.source.visible && self.source.page.is_none() {
+            self.load_source(1, 1);
         }
     }
 
     fn tools_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.add_enabled(self.viewer.num_atoms() > 0, Icon::Edit.button("Edit structure…")).clicked() {
+            self.start_editor(false);
+            ui.close();
+        }
+        if self.viewer.has_source() && ui.add(Icon::Source.tab("Source", self.source.visible)).clicked() {
+            self.toggle_source();
+            ui.close();
+        }
+        ui.separator();
         if ui
             .button("Rebond")
             .on_hover_text("Find the bonds again from covalent radii, for the geometry shown")
@@ -692,10 +724,14 @@ impl MolvizApp {
         }
         ui.separator();
         if ui
-            .checkbox(&mut self.spectrum, "Vibrational spectra")
+            .checkbox(&mut self.spectrum, (Icon::Vibrations.shape(17.),"Vibrational spectra"))
             .on_hover_text("Of the set of frequencies looked at")
             .changed()
         {
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            if self.spectrum && self.viewer.has_calculation_view(molviz_app::calculation::ResultView::Frequencies) {
+                self.show_calculation_view(molviz_app::calculation::ResultView::Frequencies);
+            }
             ui.close();
         }
         if self.viewer.excitations().is_some()
@@ -718,7 +754,7 @@ impl MolvizApp {
         for (index, label) in labels.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(label);
-                if ui.small_button("×").clicked() {
+                if Icon::Close.action(ui, "Remove measurement").clicked() {
                     removed = Some(index);
                 }
             });
@@ -1003,14 +1039,18 @@ impl MolvizApp {
     /// The side panel of a wide window, with a button to hide it.
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        if self.panel_tabs(ui, "«", "Hide the panel") {
+        if self.panel_tabs(ui, Icon::Collapse, "Hide the panel") {
             self.side_panel = false;
         }
         self.panel_body(ui);
     }
 
     /// The tabs there are, and a button to close; returns whether it was clicked.
-    fn panel_tabs(&mut self, ui: &mut egui::Ui, close: &str, hint: &str) -> bool {
+    fn panel_tabs(&mut self, ui: &mut egui::Ui, close: Icon, hint: &str) -> bool {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        if self.has_result_panel() {
+            return self.calculation_tabs(ui, close, hint);
+        }
         let has_files = self.viewer.project().is_some();
         let has_sections = !self.viewer.sections().is_empty();
         let has_summary = self.viewer.name().is_some();
@@ -1040,7 +1080,7 @@ impl MolvizApp {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                closed = ui.button(close).on_hover_text(hint).clicked();
+                closed = close.action(ui, hint).clicked();
             });
         });
         ui.separator();
@@ -1048,6 +1088,10 @@ impl MolvizApp {
     }
 
     fn panel_body(&mut self, ui: &mut egui::Ui) -> Picked {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        if self.has_result_panel() {
+            return self.calculation_details(ui);
+        }
         match self.panel_tab {
             PanelTab::Files => self.file_list(ui),
             PanelTab::Sections => self.section_list(ui),
@@ -1067,7 +1111,28 @@ impl MolvizApp {
         if labels.is_empty() {
             return Picked::Nothing;
         }
-        ui.label("Surface field");
+        let homo = labels.iter().position(|s| s.starts_with("HOMO "));
+        let lumo = labels.iter().position(|s| s.starts_with("LUMO "));
+        if homo.is_some() || lumo.is_some() {
+            ui.horizontal(|ui| {
+                if ui.add_enabled(options.field > 0, Icon::Previous.button(""))
+                    .on_hover_text("Previous orbital").clicked() {
+                    options.field -= 1;
+                }
+                for (index, label) in [(homo, "HOMO"), (lumo, "LUMO")] {
+                    if let Some(i) = index && ui.add(Icon::Orbitals.tab(label, options.field == i)).clicked() {
+                        options.field = i;
+                        options.visible = true;
+                    }
+                }
+                if ui.add_enabled(options.field + 1 < labels.len(), Icon::Next.button(""))
+                    .on_hover_text("Next orbital").clicked() {
+                    options.field += 1;
+                }
+            });
+        } else {
+            ui.label("Surface field");
+        }
         if labels.len() > 1 {
             egui::ComboBox::from_id_salt("volume field")
                 .width(ui.available_width().min(340.))
@@ -1229,7 +1294,18 @@ impl MolvizApp {
                 ui.label(note);
             }
             if self.viewer.summary().is_empty() {
-                ui.weak("No calculation summary is available in this format.");
+                let mut counts = std::collections::BTreeMap::new();
+                let mut mass = 0_f64;
+                for &element in self.viewer.elements() {
+                    *counts.entry(element.symbol()).or_insert(0_u32) += 1;
+                    mass += f64::from(element.mass());
+                }
+                if !counts.is_empty() && !counts.contains_key(Element::UNKNOWN.symbol()) {
+                    ui.label(format!("{mass:.3} u"));
+                }
+                for (symbol, count) in counts {
+                    ui.label(format!("{symbol}  ·  {count}"));
+                }
                 if let Some(energy) = self.viewer.energy() {
                     ui.label(format!("Frame energy: {energy:.8} Eh"));
                 }
@@ -1398,7 +1474,7 @@ impl MolvizApp {
                 egui::Frame::side_top_panel(ui.style()).show(ui, |ui| {
                     ui.set_min_size(vec2(width, content.height()));
                     ui.set_max_size(vec2(width, content.height()));
-                    if self.panel_tabs(ui, "×", "Close") {
+                    if self.panel_tabs(ui, Icon::Close, "Close") {
                         self.drawer = false;
                     }
                     match self.panel_body(ui) {
@@ -1486,8 +1562,8 @@ impl MolvizApp {
     fn animation_settings(&mut self, ui: &mut egui::Ui) {
         let viewer = &mut self.viewer;
         const VECTORS: &str = "Show displacement vectors";
-        // A phone has room for one thing a row.
-        if self.touch {
+        // A docked View panel may leave a desktop window as narrow as a phone.
+        if self.touch || ui.available_width() < 660. {
             centered(ui, "vectors", |ui| {
                 ui.checkbox(&mut viewer.show_arrows, VECTORS)
             });
@@ -1606,9 +1682,9 @@ impl MolvizApp {
                 self.viewer.set_frame(frames[shown - 1]);
                 self.player.playing = false;
             }
-            if has_plot {
-                ui.toggle_value(&mut self.plot_window, "Plot")
-                    .on_hover_text("The plot and a table of values in a window");
+            if has_plot && ui.add(Icon::Energy.tab("Plot", self.plot_window))
+                .on_hover_text("The plot and a table of values in a window").clicked() {
+                self.plot_window = !self.plot_window;
             }
         });
         if let Some(energy) = self.viewer.energy() {
@@ -1624,7 +1700,11 @@ impl MolvizApp {
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        self.handle_input(ui, &response, rect);
+        if let Some(editor) = &mut self.editor {
+            editor.input(ui, &response, rect);
+        } else {
+            self.handle_input(ui, &response, rect);
+        }
 
         let Some(render_state) = frame.wgpu_render_state() else {
             return;
@@ -1636,18 +1716,32 @@ impl MolvizApp {
         );
         let (device, queue) = (&render_state.device, &render_state.queue);
         let aspect = size.0 as f32 / size.1 as f32;
-        self.viewer.sync(&mut self.renderer, device, queue, aspect);
         let time = ui.input(|input| input.time);
-        let options = self.viewer.render_options(time, background(ui));
+        let (camera, options) = if let Some(editor) = &mut self.editor {
+            editor.model.sync(&mut self.renderer, device, queue, aspect);
+            (&editor.model.camera, editor.model.display().render_options(time, background(ui)))
+        } else {
+            self.viewer.sync(&mut self.renderer, device, queue, aspect);
+            (&self.viewer.camera, self.viewer.render_options(time, background(ui)))
+        };
         self.renderer
-            .render(device, queue, &self.viewer.camera, size, &options);
-        if self.viewer.is_animating() {
+            .render(device, queue, camera, size, &options);
+        if self.editor.is_none() && self.viewer.is_animating() {
             ui.ctx().request_repaint();
         }
 
         if let Some(id) = self.egui_texture(render_state, size) {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter().image(id, rect, uv, Color32::WHITE);
+        }
+        if let Some(editor) = &self.editor {
+            let display = editor.model.display();
+            if display.appearance().axes {
+                view::draw_axes(ui, rect, &display.camera, options.background);
+            }
+            self.draw_labels(ui, rect, time, options.background);
+            editor.highlight(ui, rect);
+            return;
         }
         if self.viewer.show_cell {
             self.draw_cell(ui, rect, options.background);
@@ -1657,6 +1751,9 @@ impl MolvizApp {
         self.draw_measurements(ui, rect, time);
         let placed = self.draw_labels(ui, rect, time, options.background);
         self.draw_measurement_values(ui, rect, time, options.background, placed);
+        if self.viewer.appearance().axes {
+            view::draw_axes(ui, rect, &self.viewer.camera, options.background);
+        }
         self.selection_bar(ui, rect);
     }
 
@@ -1730,7 +1827,7 @@ impl MolvizApp {
                                 .clicked();
                         }
                         clear = ui
-                            .button("×")
+                            .add(Icon::Close.button(""))
                             .on_hover_text("Clear the selection")
                             .clicked();
                     });
@@ -1880,25 +1977,36 @@ impl MolvizApp {
 
     /// Labels of the atoms in sight; returns where they went.
     fn draw_labels(&self, ui: &egui::Ui, rect: Rect, time: f64, _background: [u8; 3]) -> Vec<Rect> {
-        let labels = self.viewer.labels;
-        let elements = self.viewer.elements();
+        let viewer = self.editor.as_ref().map_or(&self.viewer, |e| e.model.display());
+        let labels = viewer.labels;
+        let elements = viewer.elements();
         if labels == Labels::None || elements.len() > MAX_LABELS {
             return Vec::new();
         }
-        let font = FontId::proportional(if self.touch { 15.0 } else { 14.0 });
+        let font = FontId::proportional(
+            viewer.appearance().label_scale * if self.touch { 15.0 } else { 14.0 },
+        );
         let painter = ui.painter_at(rect);
-        let positions = self.viewer.displayed_positions(time);
-        let camera = &self.viewer.camera;
-        let shown = unhidden_atoms(camera, &positions, self.viewer.atom_radii(), rect);
-        let eye = camera.target + camera.rotation.inverse() * Vec3::new(0.0, 0.0, camera.distance);
+        let positions = viewer.displayed_positions(time);
+        let camera = &viewer.camera;
+        let shown = unhidden_atoms(camera, &positions, viewer.atom_radii(), rect);
+        let toward_eye = camera.rotation.inverse() * Vec3::Z;
+        let eye = camera.target + toward_eye * camera.eye_distance();
         // Nearest first: a label that would run into one already placed, as where atoms overlap
         // on screen, is left out, so that the atom in front keeps its own.
         let mut order: Vec<usize> = (0..elements.len().min(positions.len()))
             .filter(|&i| shown.get(i).copied().unwrap_or(true))
             .collect();
         // By the near surface: a large atom covers a small one with a nearer centre.
-        let radii = self.viewer.atom_radii();
-        let near = |i: usize| positions[i].distance(eye) - radii.get(i).copied().unwrap_or(0.0);
+        let radii = viewer.atom_radii();
+        let near = |i: usize| {
+            let distance = if camera.orthographic {
+                (eye - positions[i]).dot(toward_eye)
+            } else {
+                positions[i].distance(eye)
+            };
+            distance - radii.get(i).copied().unwrap_or(0.0)
+        };
         order.sort_by(|&a, &b| near(a).total_cmp(&near(b)));
         // Of two atoms whose labels collide, the one on top where they overlap keeps its label.
         let aspect = rect.width() / rect.height();
@@ -1926,12 +2034,12 @@ impl MolvizApp {
         let mut placed: Vec<(Rect, usize, egui::Pos2, std::sync::Arc<egui::Galley>)> = Vec::new();
         for index in order {
             let (Some(label), Some(at)) = (
-                labels.text(index, elements[index], self.viewer.charge(index)),
+                labels.text(index, elements[index], viewer.charge(index)),
                 screen_point(camera, positions[index], rect),
             ) else {
                 continue;
             };
-            let [r, g, b] = self.viewer.atom_label_color(index);
+            let [r, g, b] = viewer.atom_label_color(index);
             let galley = painter.layout_no_wrap(label, font.clone(), Color32::from_rgb(r, g, b));
             let area = Rect::from_center_size(at, galley.size());
             let clashes: Vec<usize> = placed
@@ -2041,31 +2149,7 @@ impl MolvizApp {
     }
 
     fn handle_input(&mut self, ui: &egui::Ui, response: &egui::Response, rect: Rect) {
-        let camera = &mut self.viewer.camera;
-        let multi_touch = ui.input(|input| input.multi_touch());
-        if let Some(touch) = multi_touch {
-            camera.zoom(touch.zoom_delta);
-            camera.roll(touch.rotation_delta);
-            camera.pan(
-                touch.translation_delta.x,
-                touch.translation_delta.y,
-                rect.height(),
-            );
-        } else if response.dragged_by(PointerButton::Primary) {
-            let delta = response.drag_delta() * ROTATE_SPEED;
-            camera.rotate(delta.x, delta.y);
-        } else if response.dragged_by(PointerButton::Secondary)
-            || response.dragged_by(PointerButton::Middle)
-        {
-            let delta: Vec2 = response.drag_delta();
-            camera.pan(delta.x, delta.y, rect.height());
-        }
-
-        if response.hovered() {
-            let (scroll, pinch) =
-                ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
-            camera.zoom((scroll * SCROLL_ZOOM_SPEED).exp() * pinch);
-        }
+        navigate(ui, response, rect, &mut self.viewer.camera, true);
         let free_keys = ui.memory(|memory| memory.focused().is_none());
         let space = free_keys && ui.input(|input| input.key_pressed(egui::Key::Space));
         if response.double_clicked() || space {
@@ -2075,12 +2159,8 @@ impl MolvizApp {
         if response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
         {
-            let ndc = glam::Vec2::new(
-                (pointer.x - rect.left()) / rect.width() * 2.0 - 1.0,
-                1.0 - (pointer.y - rect.top()) / rect.height() * 2.0,
-            );
-            let (origin, direction) = self.viewer.camera.ray(ndc, rect.width() / rect.height());
-            match self.viewer.pick(origin, direction) {
+            let (origin, direction) = pointer_ray(&self.viewer.camera, rect, pointer);
+            match self.viewer.pick_at(ui.input(|i| i.time), origin, direction) {
                 Some(atom) => self.viewer.select_atom(atom),
                 None => self.viewer.clear_selection(),
             }
@@ -2206,7 +2286,8 @@ fn unhidden_atoms(
     if radii.len() != positions.len() {
         return vec![true; positions.len()];
     }
-    let eye = camera.target + camera.rotation.inverse() * Vec3::new(0.0, 0.0, camera.distance);
+    let toward_eye = camera.rotation.inverse() * Vec3::Z;
+    let eye = camera.target + toward_eye * camera.eye_distance();
     let right = camera.rotation.inverse() * Vec3::X;
     // Atoms by the cells of a screen grid that their discs reach, so that each atom is checked
     // against its neighbours on screen only.
@@ -2232,7 +2313,12 @@ fn unhidden_atoms(
             let Some((center, _)) = discs[i] else {
                 return true;
             };
-            let to_i = positions[i] - eye;
+            let origin = if camera.orthographic {
+                positions[i] + toward_eye * (eye - positions[i]).dot(toward_eye)
+            } else {
+                eye
+            };
+            let to_i = positions[i] - origin;
             let direction = to_i.normalize_or_zero();
             // Where the ray through the middle of atom i meets its surface.
             let front = to_i.length() - radii[i];
@@ -2244,7 +2330,7 @@ fn unhidden_atoms(
                             if j == i {
                                 return false;
                             }
-                            let to_j = positions[j] - eye;
+                            let to_j = positions[j] - origin;
                             let along = to_j.dot(direction);
                             let miss2 = to_j.length_squared() - along * along;
                             let r2 = radii[j] * radii[j];
@@ -2367,7 +2453,6 @@ impl eframe::App for MolvizApp {
         // What shows under the system bars is the background of the scene.
         let [r, g, b] = self
             .viewer
-            .style()
             .background()
             .unwrap_or(if visuals.dark_mode {
                 BACKGROUND_DARK
@@ -2392,12 +2477,24 @@ impl eframe::App for MolvizApp {
         // clear colour fills them with the background of the scene.
         let content = ui.ctx().content_rect();
         ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-            self.layout(ui, frame)
+            #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+            self.poll_calculation(ui.ctx());
+            self.layout(ui, frame);
+            self.finish_navigation(ui.ctx());
+            #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+            self.calculation_dialog(ui);
         });
     }
 }
 
 impl MolvizApp {
+    fn has_result_panel(&self) -> bool {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        { self.viewer.calculation().is_some() && self.viewer.project().is_none() }
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        { false }
+    }
+
     /// Whether there is anything to choose between: several sections, or modes.
     fn has_choices(&self) -> bool {
         let sections = self.viewer.sections();
@@ -2408,9 +2505,16 @@ impl MolvizApp {
     }
 
     fn layout(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        if self.editor.is_some() {
+            self.editor_layout(ui, frame);
+            return;
+        }
         // A wide window has a side panel; a phone and a narrow window a drawer instead. Either is
         // only worth it with something to choose from.
-        let access = match (self.has_choices(), ui.available_width() >= WIDE_LAYOUT) {
+        let view_width = if self.view_panel.open && !self.source.visible { 286. } else { 0. };
+        let result = self.has_result_panel();
+        let wide = if result { 705. } else { WIDE_LAYOUT };
+        let access = match (self.has_choices(), ui.available_width() >= (wide + view_width).min(1000.)) {
             (false, _) => SectionsAccess::None,
             (true, true) if !self.touch => SectionsAccess::PanelToggle,
             (true, _) => SectionsAccess::Drawer,
@@ -2429,18 +2533,24 @@ impl MolvizApp {
                 self.toolbar(ui, access);
             });
         }
-        if access == SectionsAccess::PanelToggle && self.side_panel {
+        if !self.source.visible {
+            self.view_panel.show(ui, &mut self.viewer);
+        }
+        if access == SectionsAccess::PanelToggle && self.side_panel && ui.available_width() >= 700.0 {
             egui::Panel::left("sections")
                 .resizable(true)
                 .default_size(300.0)
-                .size_range(180.0..=640.0)
+                .size_range(if result { 259.0..=(ui.available_width() * 0.55).min(640.0) } else { 180.0..=640.0 })
                 .show(ui, |ui| self.side_panel(ui));
         }
-        if !self.viewer.sections().is_empty() {
+        if self.viewer.vibrations().is_some()
+            || self.viewer.frames_in_view().is_some_and(|set| set.frames.len() > 1)
+        {
             egui::Panel::bottom("context").show(ui, |ui| self.bottom_bar(ui));
         }
+        let background = if self.source.visible { egui::Frame::central_panel(ui.style()) } else { egui::Frame::NONE };
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
+            .frame(background)
             .show(ui, |ui| {
                 if self.source.visible {
                     if let Some(line) = self
@@ -2478,6 +2588,44 @@ impl MolvizApp {
         self.plot_window(ui);
         self.atom_types_window(ui);
         self.link_window(ui);
+    }
+}
+
+fn pointer_ray(camera: &OrbitCamera, rect: Rect, pointer: egui::Pos2) -> (Vec3, Vec3) {
+    let ndc = glam::Vec2::new(
+        (pointer.x - rect.left()) / rect.width() * 2.0 - 1.0,
+        1.0 - (pointer.y - rect.top()) / rect.height() * 2.0,
+    );
+    camera.ray(ndc, rect.aspect_ratio())
+}
+
+fn navigate(ui: &egui::Ui, response: &egui::Response, rect: Rect, camera: &mut OrbitCamera, rotate: bool) {
+    let multi_touch = ui.input(|input| input.multi_touch());
+    if let Some(touch) = multi_touch.filter(|_| response.contains_pointer() || response.dragged()) {
+        camera.zoom(touch.zoom_delta);
+        camera.roll(touch.rotation_delta);
+        camera.pan(
+            touch.translation_delta.x,
+            touch.translation_delta.y,
+            rect.height(),
+        );
+        // InputState::zoom_delta also includes this pinch.
+        return;
+    }
+    if rotate && response.dragged_by(PointerButton::Primary) {
+        let delta = response.drag_delta() * ROTATE_SPEED;
+        camera.rotate(delta.x, delta.y);
+    } else if response.dragged_by(PointerButton::Secondary)
+        || response.dragged_by(PointerButton::Middle)
+    {
+        let delta: Vec2 = response.drag_delta();
+        camera.pan(delta.x, delta.y, rect.height());
+    }
+
+    if response.hovered() {
+        let (scroll, pinch) =
+            ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
+        camera.zoom((scroll * SCROLL_ZOOM_SPEED).exp() * pinch);
     }
 }
 
@@ -2591,6 +2739,16 @@ mod tests {
         ];
         let shown = unhidden_atoms(&camera, &offset, &[0.3, 0.3, 0.3], rect);
         assert_eq!(shown, [true, true, true]);
+    }
+
+    #[test]
+    fn parallel_view_occludes_the_rear_label_off_the_central_axis() {
+        let mut camera = OrbitCamera::default();
+        camera.orthographic = true;
+        camera.fit(Vec3::ZERO, 4., 1.);
+        let rect = Rect::from_min_size(pos2(0.,0.), vec2(400.,400.));
+        let positions = [Vec3::new(1.7,1.,2.),Vec3::new(1.7,1.,-2.)];
+        assert_eq!(unhidden_atoms(&camera,&positions,&[0.2;2],rect),[true,false]);
     }
 
     #[test]
