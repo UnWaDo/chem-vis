@@ -135,7 +135,7 @@ async function testViewer(url) {
     await shellAction(page, "openLink", [origin + "/index.php/s/TestShare?dir=/", origin + "/public.php/webdav/", "TestShare", "private"]);
     const help = page.locator("#dav-help");
     await help.waitFor();
-    assert.equal(await help.locator("a").getAttribute("href"), origin + "/index.php/s/TestShare/download");
+    assert.equal(await help.locator("a").getAttribute("href"), origin + "/index.php/s/TestShare");
     assert.equal(await help.locator("code").textContent(), new URL(url).origin);
     const choose = page.waitForEvent("filechooser");
     await help.locator("#dav-pick").click();

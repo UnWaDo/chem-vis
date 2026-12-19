@@ -4,15 +4,15 @@ function headers(access) {
   return {Authorization: "Basic " + btoa(Array.from(pair, byte => String.fromCharCode(byte)).join(""))};
 }
 
-// A navigation can download a public archive even when the DAV server does not
-// permit cross-origin reads. Never put the Basic auth credentials in this URL.
-export function archiveUrl(link) {
+// Nextcloud may require a SameSite=Strict cookie for the download. Open the
+// public page first so its own download button can make a same-site request.
+export function shareUrl(link) {
   const url = new URL(link);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
       url.pathname.split("/").includes("remote.php")) return null;
   const share = url.pathname.match(/^(.*\/s\/[a-zA-Z0-9_-]+)(?:\/download)?\/?$/);
   if (!share) return null;
-  url.pathname = share[1] + "/download";
+  url.pathname = share[1];
   url.search = url.hash = "";
   return url.href;
 }
