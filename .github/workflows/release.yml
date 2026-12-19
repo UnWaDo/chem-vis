@@ -23,33 +23,61 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - id: source
-        name: Verify release input and Android signature
+        name: Check release branch, version and parent on main
+        shell: bash
         run: |
           set -euo pipefail
           version=${GITHUB_REF_NAME#release/v}
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ $version == "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')" ]]
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid release branch name"; exit 1; }
+          cargo_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          [[ $version == "$cargo_version" ]] || { echo "::error::Release number differs from Cargo.toml"; exit 1; }
           source=$(git rev-parse HEAD^)
-          [[ $source == "$(git ls-remote origin refs/heads/main | cut -f1)" ]]
-          [[ "$(git diff --name-only HEAD^ HEAD)" == "release-input/molviz.apk" ]]
-          [[ -f release-input/molviz.apk && ! -L release-input/molviz.apk ]]
+          main=$(git rev-parse --verify refs/remotes/origin/main)
+          [[ $source == "$main" ]] || { echo "::error::Release parent $source is not the main commit $main"; exit 1; }
+          [[ "$(git diff --name-only HEAD^ HEAD)" == "release-input/molviz.apk" ]] || { echo "::error::Unexpected files in release input"; exit 1; }
+          [[ -f release-input/molviz.apk && ! -L release-input/molviz.apk ]] || { echo "::error::Missing release APK"; exit 1; }
           echo "sha=$source" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          apk=release-input/molviz.apk
-          tools=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
-          "$tools" verify --verbose --print-certs "$apk" | tee signer.txt
-          grep -Fx 'Number of signers: 1' signer.txt
-          grep -Fx 'Signer #1 certificate SHA-256 digest: 4e8f97474923b8f730e2ade56fca90e0c57065e9fc6e04c1e02017ae917461a8' signer.txt
-          "$(dirname "$tools")/aapt" dump badging "$apk" > badging.txt
-          grep -F "package: name='dev.molviz.app'" badging.txt | grep -F "versionName='$version'"
-          grep -F "native-code: 'arm64-v8a'" badging.txt
+      - name: Locate Android SDK tools
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          if [[ ! -x "$tools/apksigner" || ! -x "$tools/aapt" ]]; then
+            for dir in "$ANDROID_HOME"/build-tools/*; do
+              if [[ -x "$dir/apksigner" && -x "$dir/aapt" ]]; then tools=$dir; fi
+            done
+          fi
+          [[ -x "$tools/apksigner" && -x "$tools/aapt" ]] || { echo "::error::Android SDK tools are missing"; exit 1; }
+          echo "BUILD_TOOLS=$tools" >> "$GITHUB_ENV"
+      - name: Verify the Android release signature
+        run: |
+          set -euo pipefail
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs release-input/molviz.apk > signer.txt || { echo "::error::apksigner could not verify the APK"; exit 1; }
+          cat signer.txt
+          grep -Fxq 'Number of signers: 1' signer.txt || { echo "::error::Expected a single release signer"; exit 1; }
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: 4e8f97474923b8f730e2ade56fca90e0c57065e9fc6e04c1e02017ae917461a8' signer.txt || { echo "::error::Unexpected signing certificate"; exit 1; }
+      - name: Check Android package and ABI
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          "$BUILD_TOOLS/aapt" dump badging release-input/molviz.apk > badging.txt
+          grep -Fq "package: name='dev.molviz.app'" badging.txt || { echo "::error::Android package name mismatch"; exit 1; }
+          grep -Fq "versionName='$VERSION'" badging.txt || { echo "::error::Android version mismatch"; exit 1; }
+          grep -Fq "native-code: 'arm64-v8a'" badging.txt || { echo "::error::Expected an ARM64 Android build"; exit 1; }
+      - name: Archive the exact source commit and signed Android build
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+          SOURCE: ${{ steps.source.outputs.sha }}
+        run: |
+          set -euo pipefail
           mkdir bundles
-          cp "$apk" "bundles/Molviz-$version-Android-arm64.apk"
-          git archive --prefix="Molviz-$version/" --format=zip -o "bundles/Molviz-$version-Source.zip" "$source"
-          unzip -tq "bundles/Molviz-$version-Source.zip"
+          cp release-input/molviz.apk "bundles/Molviz-$VERSION-Android-arm64.apk"
+          git archive --prefix="Molviz-$VERSION/" --format=zip -o "bundles/Molviz-$VERSION-Source.zip" "$SOURCE"
+          unzip -tq "bundles/Molviz-$VERSION-Source.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-source
