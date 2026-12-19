@@ -28,9 +28,15 @@ pub(super) struct ViewTransition {
 }
 
 impl EditorPane {
-    pub fn input(&mut self, ui: &egui::Ui, response: &egui::Response, rect: Rect) {
+    pub fn input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: Rect,
+        controls: &Controls,
+    ) {
         self.hover = None;
-        if self.confirm_close || !rect.is_positive() {
+        if self.confirm_close || self.library_dialog.is_some() || !rect.is_positive() {
             return;
         }
         let primary_down = ui.input(|i| i.pointer.primary_down());
@@ -41,7 +47,7 @@ impl EditorPane {
             }
         }
         let popup = egui::Popup::is_any_open(ui.ctx());
-        let keys = !ui.ctx().egui_wants_keyboard_input() && !popup;
+        let keys = crate::controls::free_keys(ui);
         // egui removes text focus on Escape before the frame begins. Remember
         // the previous frame to avoid also using that same key to leave a tool.
         let was_editing = std::mem::replace(&mut self.field_or_menu_focused, !keys);
@@ -76,7 +82,7 @@ impl EditorPane {
         if navigating {
             self.view = None;
         }
-        navigate(
+        controls.navigate(
             ui,
             response,
             rect,
@@ -120,24 +126,19 @@ impl EditorPane {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         if self.drag.is_none() && keys && !self.pinching {
-            use egui::{Key, Modifiers};
-            ui.input_mut(|i| {
-                if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                    || i.consume_key(Modifiers::COMMAND, Key::Y)
-                {
-                    self.history(true);
-                } else if i.consume_key(Modifiers::COMMAND, Key::Z) {
-                    self.history(false);
-                }
-                if i.consume_key(Modifiers::COMMAND, Key::A) {
-                    self.select_all();
-                }
-                if self.tool.movable() && i.consume_key(Modifiers::NONE, Key::Delete) {
-                    self.model.remove();
-                }
-                self.fit |= i.consume_key(Modifiers::NONE, Key::Space);
-            });
-            if move_by_keys(ui, &mut self.model.camera, rect.height()) {
+            if controls.pressed(ui, Action::Redo) {
+                self.history(true);
+            } else if controls.pressed(ui, Action::Undo) {
+                self.history(false);
+            }
+            if controls.pressed(ui, Action::SelectAll) {
+                self.select_all();
+            }
+            if self.tool.movable() && controls.pressed(ui, Action::Delete) {
+                self.model.remove();
+            }
+            self.fit |= controls.pressed(ui, Action::Fit);
+            if controls.move_camera(ui, &mut self.model.camera, rect.height()) {
                 self.view = None;
                 ui.ctx().request_repaint();
             }
@@ -394,6 +395,20 @@ impl EditorPane {
                 match self.guide_input {
                     GuideInput::First => self.guide_input = GuideInput::Second(p),
                     GuideInput::Second(start) => self.set_guide(p - start),
+                    GuideInput::PlaneFirst => self.guide_input = GuideInput::PlaneSecond(p),
+                    GuideInput::PlaneSecond(a) if (p - a).length_squared() > 1e-10 => {
+                        self.guide_input = GuideInput::PlaneThird(a, p);
+                    }
+                    GuideInput::PlaneSecond(_) => {
+                        self.message = Some("Pick a different second atom.")
+                    }
+                    GuideInput::PlaneThird(a, b) => {
+                        if let Some(normal) = Self::plane_normal(a, b, p) {
+                            self.set_guide(normal);
+                        } else {
+                            self.message = Some("Pick a third atom away from the line.");
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -425,12 +440,32 @@ impl EditorPane {
                     self.model.select(picked);
                 }
             }
+            Tool::Library => {
+                if let Some(p) = position
+                    && let Some(entry) = &self.placing
+                {
+                    let empty = self.model.is_empty();
+                    if self
+                        .model
+                        .insert_saved_fragment(&entry.fragment, p, picked, entry.anchor)
+                    {
+                        self.message = None;
+                        self.fit = empty;
+                        self.ensure_visible = true;
+                    } else {
+                        self.message = Some(if entry.anchor.is_some() {
+                            "Pick an atom to attach the fragment."
+                        } else {
+                            "Click empty space to place a separate molecule."
+                        });
+                    }
+                }
+            }
             Tool::Insert(f) => {
                 if let Some(p) = position {
                     self.fit = self.model.is_empty();
                     self.model.insert_fragment(f, p, picked);
                     self.ensure_visible = true;
-                    self.tool = Tool::Group;
                 }
             }
             Tool::AddAtom if picked.is_none() => {
@@ -494,6 +529,129 @@ fn on_plane(camera: &OrbitCamera, (origin, direction): (Vec3, Vec3), center: Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drag_modifier_selects_and_uses_the_same_axis_then_releases_it() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(680., 480.));
+        for (modifiers, axis) in [
+            (egui::Modifiers::SHIFT, Axis::X),
+            (egui::Modifiers::CTRL, Axis::Y),
+            (egui::Modifiers::SHIFT | egui::Modifiers::CTRL, Axis::Z),
+        ] {
+            let mut pane = EditorPane::new(None);
+            pane.model.add(Element(6), Vec3::ZERO);
+            pane.choose(Tool::Atom);
+            let press = rect.center();
+            pane.drag = Some(Drag::Move {
+                atom: Some(0),
+                origin: Vec3::ZERO,
+                press,
+            });
+            let input = egui::RawInput {
+                events: vec![egui::Event::ModifiersChanged(modifiers)],
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let active = pane.effective_axis(ui);
+                assert!(active == axis);
+                let direction = active.direction(Vec3::ZERO);
+                pane.update_drag(rect, press + vec2(42., 26.), direction);
+                let delta = pane.model.position(0);
+                assert!(delta.length() > 0.001 && delta.cross(direction.unwrap()).length() < 1e-5);
+            })
+            .drop_without_applying_deltas();
+            pane.finish();
+            ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(pane.effective_axis(ui) == Axis::Free);
+                },
+            )
+            .drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn a_plane_guide_rejects_collinear_picks_and_moves_along_its_normal() {
+        let mut pane = EditorPane::new(None);
+        for p in [Vec3::ZERO, Vec3::X, 2. * Vec3::X, Vec3::Y + Vec3::Z] {
+            pane.model.add(Element(6), p);
+        }
+        pane.choose(Tool::Atom);
+        pane.guide_input = GuideInput::PlaneFirst;
+        for i in [0, 0, 1, 2] {
+            pane.click_canvas(Some(i), None);
+        }
+        assert!(matches!(pane.guide_input, GuideInput::PlaneThird(..)));
+        assert!(pane.message.is_some());
+        pane.click_canvas(Some(3), None);
+        assert!(matches!(pane.guide_input, GuideInput::Closed));
+        assert!(pane.axis == Axis::Guide);
+        assert!(
+            pane.guide
+                .abs_diff_eq((Vec3::Z - Vec3::Y).normalize(), 1e-6)
+        );
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 500.));
+        let press = rect.center();
+        pane.model.select(Some(0));
+        pane.drag = Some(Drag::Move {
+            atom: Some(0),
+            origin: Vec3::ZERO,
+            press,
+        });
+        pane.update_drag(rect, press + vec2(22., 31.), Some(pane.guide));
+        let p = pane.model.position(0);
+        assert!(p.length() > 0.001 && p.cross(pane.guide).length() < 1e-5);
+    }
+
+    #[test]
+    fn build_keeps_the_fragment_for_repeated_placement_and_attachment() {
+        for &fragment in Fragment::ORGANIC.iter().chain(Fragment::ORGANOMETALLIC) {
+            let mut pane = EditorPane::new(None);
+            let tool = Tool::Insert(fragment);
+            pane.choose(tool);
+            pane.click_canvas(None, Some(Vec3::ZERO));
+            let size = pane.model.selection().len();
+            assert!(size > 0 && pane.tool == tool, "{fragment:?}");
+            pane.click_canvas(None, Some(10. * Vec3::X));
+            assert_eq!(pane.model.export_structure().elements.len(), 2 * size);
+            assert!(pane.tool == tool);
+            pane.click_canvas(Some(0), Some(pane.model.position(0)));
+            assert_eq!(pane.model.export_structure().elements.len(), 3 * size);
+            assert!(pane.tool == tool);
+            pane.history(false);
+            assert_eq!(pane.model.export_structure().elements.len(), 2 * size);
+            assert!(pane.tool == tool);
+        }
+    }
+
+    #[test]
+    fn replacing_terminal_hydrogens_keeps_the_active_fragment() {
+        let mut pane = EditorPane::new(None);
+        pane.choose(Tool::Insert(Fragment::Methyl));
+        pane.click_canvas(None, Some(Vec3::ZERO));
+        pane.choose(Tool::Insert(Fragment::Hydroxy));
+        for h in [3, 2] {
+            assert_eq!(pane.model.element(h), Element(1));
+            pane.click_canvas(Some(h), Some(pane.model.position(h)));
+            assert!(pane.tool == Tool::Insert(Fragment::Hydroxy));
+        }
+        let structure = pane.model.export_structure();
+        assert_eq!(structure.elements.len(), 6);
+        assert_eq!(
+            structure
+                .elements
+                .iter()
+                .filter(|e| **e == Element(8))
+                .count(),
+            2
+        );
+    }
 
     #[test]
     fn constrained_drag_stays_on_the_guide_including_an_end_on_axis() {

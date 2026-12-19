@@ -234,6 +234,7 @@ pub(super) struct Template {
     pub atoms: Vec<(Element, Vec3)>,
     pub bonds: Vec<[u32; 2]>,
     pub anchors: Vec<usize>,
+    pub properties: Option<molviz_core::Topology>,
 }
 
 fn tetrahedral(axis: Vec3) -> [Vec3; 3] {

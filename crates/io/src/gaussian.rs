@@ -9,8 +9,7 @@ use molviz_core::{CalcResult, Element, Excitation, Mode, Vibrations};
 use molviz_vfs::ReadSeek;
 
 use crate::ParseError;
-use crate::orca::Block;
-use crate::steps::{Geometry, Steps, mode};
+use crate::steps::{Block, Geometry, Steps, mode};
 use crate::text::{Lines, parse_floats};
 
 pub(crate) fn looks_like_gaussian(head: &str) -> bool {

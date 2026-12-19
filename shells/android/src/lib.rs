@@ -39,11 +39,18 @@ fn android_main(app: AndroidApp) {
         }
     };
     let startup = Startup {
-        save_xyz: Some(Box::new(move |text| {
-            report(activity.call(c"saveXyz", c"(Ljava/lang/String;)V", &[text]));
+        save_file: Some(Box::new(move |filename, text| {
+            report(activity.call(
+                c"saveFile",
+                c"(Ljava/lang/String;Ljava/lang/String;)V",
+                &[filename, text],
+            ));
         })),
         pick_file: Some(Box::new(move || {
             report(activity.call(c"pickFile", c"()V", &[]));
+        })),
+        pick_extension: Some(Box::new(move |id, _| {
+            report(activity.call(c"pickExtension", c"(Ljava/lang/String;)V", &[id]));
         })),
         pick_cube: Some(Box::new(move |generation| {
             report(activity.call(
@@ -274,6 +281,39 @@ extern "system" fn Java_dev_molviz_app_MainActivity_onFileReady(
     // SAFETY: called by the JVM with a valid env and string.
     let path = unsafe { rust_string(env, path) };
     INBOX.push(Incoming::Open(path.into()));
+}
+
+#[unsafe(no_mangle)]
+extern "system" fn Java_dev_molviz_app_MainActivity_onExtensionReady(
+    env: *mut JNIEnv,
+    _class: jclass,
+    id: jstring,
+    path: jstring,
+    error: jstring,
+) {
+    // SAFETY: all three arguments are non-null, local JNI strings.
+    let (id, path, error) = unsafe {
+        (
+            rust_string(env, id),
+            rust_string(env, path),
+            rust_string(env, error),
+        )
+    };
+    let item = if !error.is_empty() {
+        Incoming::Extension {
+            id,
+            data: Err(error),
+        }
+    } else {
+        match File::open(path) {
+            Ok(file) => Incoming::extension(&id, file),
+            Err(e) => Incoming::Extension {
+                id,
+                data: Err(e.to_string()),
+            },
+        }
+    };
+    INBOX.push(item);
 }
 
 #[unsafe(no_mangle)]

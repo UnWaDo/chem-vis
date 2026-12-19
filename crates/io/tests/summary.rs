@@ -1,18 +1,24 @@
 use std::io::Cursor;
 
-use molviz_core::{CalcResult, SummaryEntry};
+use molviz_core::CalcResult;
+#[cfg(any(feature = "orca", feature = "gaussian"))]
+use molviz_core::SummaryEntry;
 
+#[cfg(feature = "gaussian")]
 const GAUSSIAN: &str = include_str!("data/water-opt-freq.gaussian.log");
+#[cfg(feature = "orca")]
 const ORCA: &str = include_str!("data/water-opt-freq.orca.out");
 
 fn open(text: &str) -> CalcResult {
     molviz_io::open(Box::new(Cursor::new(text.as_bytes().to_vec()))).unwrap()
 }
 
+#[cfg(any(feature = "orca", feature = "gaussian"))]
 fn entry<'a>(result: &'a CalcResult, label: &str) -> &'a SummaryEntry {
     result.summary.iter().flat_map(|b| &b.entries).find(|e| e.label == label).unwrap()
 }
 
+#[cfg(any(feature = "orca", feature = "gaussian"))]
 fn check_references(result: &mut CalcResult, original: &str) {
     for block in &result.summary {
         assert!(!block.entries.is_empty());
@@ -33,6 +39,7 @@ fn check_references(result: &mut CalcResult, original: &str) {
     }
 }
 
+#[cfg(feature = "gaussian")]
 #[test]
 fn gaussian_final_energies_per_job_and_thermochemistry_have_exact_provenance() {
     let thermo = " Zero-point correction=                           0.021234 (Hartree/Particle)\n\
@@ -66,6 +73,7 @@ fn gaussian_final_energies_per_job_and_thermochemistry_have_exact_provenance() {
     check_references(&mut result, &text);
 }
 
+#[cfg(feature = "orca")]
 #[test]
 fn orca_thermochemistry_metadata_and_final_energy() {
     let thermo = "THERMOCHEMISTRY AT 298.15K\n\
@@ -93,6 +101,7 @@ fn orca_thermochemistry_metadata_and_final_energy() {
     check_references(&mut result, &text);
 }
 
+#[cfg(feature = "gaussian")]
 #[test]
 fn gaussian_raman_activities_coexist_with_ir_and_missing_values_stay_unknown() {
     let text = GAUSSIAN.replace("  Atom  AN", " Raman Activ --     1.2345     0.0000     ********\n  Atom  AN");
@@ -103,6 +112,7 @@ fn gaussian_raman_activities_coexist_with_ir_and_missing_values_stay_unknown() {
     assert!(open(GAUSSIAN).vibrations().next().unwrap().modes.iter().all(|m| m.raman_activity.is_none()));
 }
 
+#[cfg(feature = "orca")]
 #[test]
 fn orca_raman_uses_original_mode_numbers_not_filtered_indices() {
     let block = "RAMAN SPECTRUM\n-------------\n\n Mode freq Activity Depolarization\n      cm**-1 A**4/amu\n------------------------------------\n\
@@ -117,6 +127,7 @@ fn orca_raman_uses_original_mode_numbers_not_filtered_indices() {
     assert!(open(ORCA).vibrations().next().unwrap().modes.iter().all(|m| m.raman_activity.is_none()));
 }
 
+#[cfg(feature = "orca")]
 #[test]
 fn orca_compound_jobs_keep_their_own_final_energies() {
     let text = ORCA.replace("|  1> !", "JOB NUMBER 1\n|  1> !")

@@ -46,6 +46,28 @@ impl FragmentPlacement {
 }
 
 impl Geometry {
+    pub(super) fn push_atom(&mut self, element: Element, point: Vec3, group: usize) {
+        let t = &mut self.topology;
+        t.elements.push(element);
+        self.positions.push(point.to_array());
+        self.groups.push(group);
+        if !t.formal_charges.is_empty() {
+            t.formal_charges.push(0);
+        }
+        if !t.names.is_empty() {
+            t.names.push(String::new());
+        }
+        if !t.sybyl_types.is_empty() {
+            t.sybyl_types.push(String::new());
+        }
+        if !t.charges.is_empty() {
+            t.charges.push(0.);
+        }
+        if !t.atom_ids.is_empty() {
+            t.atom_ids.clear();
+        }
+    }
+
     fn rotation_about(&self, axis: Vec3) -> f32 {
         self.rotation
             .filter(|(previous, _)| previous.abs_diff_eq(axis, 1e-6))
@@ -57,32 +79,55 @@ impl Geometry {
         for &i in &self.selection {
             keep[i] = false;
         }
+        *self = self.subset(&keep);
+    }
+
+    pub(super) fn subset(&self, keep: &[bool]) -> Geometry {
         let mut remap = vec![0; keep.len()];
         let mut result = Geometry {
             modified: self.modified,
             ..Default::default()
         };
+        let t = &self.topology;
+        let dest = &mut result.topology;
+        dest.bond_orders = t.bond_orders.as_ref().map(|_| Vec::new());
         for (i, &keep) in keep.iter().enumerate() {
             if keep {
                 remap[i] = result.positions.len() as u32;
                 result.positions.push(self.positions[i]);
-                result.elements.push(self.elements[i]);
+                dest.elements.push(t.elements[i]);
+                if let Some(&v) = t.formal_charges.get(i) {
+                    dest.formal_charges.push(v);
+                }
+                if let Some(&v) = t.atom_ids.get(i) {
+                    dest.atom_ids.push(v);
+                }
+                if let Some(&v) = t.charges.get(i) {
+                    dest.charges.push(v);
+                }
+                if let Some(v) = t.names.get(i) {
+                    dest.names.push(v.clone());
+                }
+                if let Some(v) = t.sybyl_types.get(i) {
+                    dest.sybyl_types.push(v.clone());
+                }
                 result.groups.push(self.groups[i]);
             }
         }
-        result.bonds = self
-            .bonds
-            .iter()
-            .filter_map(|&[a, b]| {
-                let (a, b) = (a as usize, b as usize);
-                (keep[a] && keep[b]).then(|| [remap[a], remap[b]])
-            })
-            .collect();
-        *self = result;
+        for (i, &bond) in t.bonds.iter().enumerate() {
+            let [a, b] = bond.map(|i| i as usize);
+            if keep[a] && keep[b] {
+                dest.bonds.push([remap[a], remap[b]]);
+                if let Some(orders) = &mut dest.bond_orders {
+                    orders.push(t.bond_orders.as_ref().unwrap()[i]);
+                }
+            }
+        }
+        result
     }
 
     pub(super) fn neighbors(&self, atom: usize) -> impl Iterator<Item = usize> + '_ {
-        self.bonds.iter().filter_map(move |&[a, b]| {
+        self.topology.bonds.iter().filter_map(move |&[a, b]| {
             if a as usize == atom {
                 Some(b as usize)
             } else if b as usize == atom {
@@ -101,7 +146,7 @@ impl StructureEditor {
             return Err("Pick two bonded atoms.");
         }
         let mut graph = vec![Vec::new(); self.geometry.positions.len()];
-        for &[a, b] in &self.geometry.bonds {
+        for &[a, b] in &self.geometry.topology.bonds {
             let (a, b) = (a as usize, b as usize);
             if (a, b) != (fixed, moving) && (b, a) != (fixed, moving) {
                 graph[a].push(b);
@@ -117,7 +162,9 @@ impl StructureEditor {
     }
     // Keep internal bonds of rigid groups, including coordination bonds and stretched bonds.
     pub(super) fn refresh_contacts(&mut self) {
-        if self.selection().len() == self.geometry.positions.len() {
+        if self.geometry.topology.bond_orders.is_some()
+            || self.selection().len() == self.geometry.positions.len()
+        {
             return;
         }
         let mut moving = vec![false; self.geometry.positions.len()];
@@ -125,9 +172,11 @@ impl StructureEditor {
             moving[i] = true;
         }
         let crossing = |&[a, b]: &[u32; 2]| moving[a as usize] != moving[b as usize];
-        self.geometry.bonds.retain(|bond| !crossing(bond));
-        self.geometry.bonds.extend(
-            detect_bonds(&self.geometry.elements, &self.geometry.positions)
+        self.geometry.topology.bonds.retain(|bond| !crossing(bond));
+        self.geometry.topology.bonds.extend(
+            self.display
+                .appearance
+                .find_bonds(&self.geometry.topology.elements, &self.geometry.positions)
                 .into_iter()
                 .filter(crossing),
         );
@@ -139,16 +188,37 @@ impl StructureEditor {
         point: Vec3,
         picked: Option<usize>,
     ) -> Option<FragmentPlacement> {
+        self.placement(fragment.template(), point, picked)
+    }
+
+    pub fn saved_fragment_preview(
+        &self,
+        fragment: &SavedFragment,
+        point: Vec3,
+        picked: Option<usize>,
+        anchor: Option<usize>,
+    ) -> Option<FragmentPlacement> {
+        if picked.is_some() != anchor.is_some() {
+            return None;
+        }
+        self.placement(fragment.template(anchor)?, point, picked)
+    }
+
+    fn placement(
+        &self,
+        mut template: Template,
+        point: Vec3,
+        picked: Option<usize>,
+    ) -> Option<FragmentPlacement> {
         if !point.is_finite() || picked.is_some_and(|i| i >= self.geometry.positions.len()) {
             return None;
         }
-        let mut template = fragment.template();
         let mut host = picked;
         let mut substitute = None;
         let mut direction = Vec3::X;
         if let Some(i) = picked {
             let neighbors: Vec<_> = self.geometry.neighbors(i).collect();
-            if self.geometry.elements[i] == Element(1) && neighbors.len() == 1 {
+            if self.geometry.topology.elements[i] == Element(1) && neighbors.len() == 1 {
                 host = Some(neighbors[0]);
                 substitute = Some(i);
                 direction = (self.position(i) - self.position(neighbors[0]))
@@ -178,7 +248,7 @@ impl StructureEditor {
         }
         let origin = host.map_or(point, |i| {
             let atom = template.anchors[0];
-            let length = self.geometry.elements[i].covalent_radius()
+            let length = self.geometry.topology.elements[i].covalent_radius()
                 + template.atoms[atom].0.covalent_radius();
             let radial = template.atoms[atom].1.length();
             self.position(i) + direction * (length * length - radial * radial).max(0.25).sqrt()
@@ -206,14 +276,32 @@ impl StructureEditor {
     /// Attach at a heavy atom, substitute a terminal H, or place the free template at a point.
     pub fn insert_fragment(&mut self, fragment: Fragment, point: Vec3, picked: Option<usize>) {
         self.finish_move();
-        let Some(FragmentPlacement {
+        if let Some(placement) = self.fragment_preview(fragment, point, picked) {
+            self.insert_placement(placement);
+        }
+    }
+
+    pub fn insert_saved_fragment(
+        &mut self,
+        fragment: &SavedFragment,
+        point: Vec3,
+        picked: Option<usize>,
+        anchor: Option<usize>,
+    ) -> bool {
+        self.finish_move();
+        let Some(placement) = self.saved_fragment_preview(fragment, point, picked, anchor) else {
+            return false;
+        };
+        self.insert_placement(placement);
+        true
+    }
+
+    fn insert_placement(&mut self, placement: FragmentPlacement) {
+        let FragmentPlacement {
             template,
             host,
             substitute,
-        }) = self.fragment_preview(fragment, point, picked)
-        else {
-            return;
-        };
+        } = placement;
         let mut host = host.map(|(i, _)| i);
         self.record(self.geometry.clone());
         if let Some(h) = substitute {
@@ -223,27 +311,53 @@ impl StructureEditor {
         }
         let start = self.geometry.positions.len();
         let tag = self.geometry.groups.iter().max().copied().unwrap_or(0) + 1;
+        if template.properties.is_some() && self.geometry.topology.bond_orders.is_none() {
+            let t = &mut self.geometry.topology;
+            t.bond_orders = Some(bond_orders(&t.elements, &self.geometry.positions, &t.bonds));
+        }
         for (element, position) in template.atoms {
-            self.geometry.elements.push(element);
-            self.geometry.positions.push(position.to_array());
-            self.geometry.groups.push(tag);
+            self.geometry.push_atom(element, position, tag);
         }
         self.geometry
+            .topology
             .bonds
             .extend(template.bonds.iter().map(|b| b.map(|i| i + start as u32)));
         if let Some(host) = host {
-            self.geometry.bonds.extend(
+            self.geometry.topology.bonds.extend(
                 template
                     .anchors
                     .iter()
                     .map(|i| [host as u32, (start + i) as u32]),
             );
         }
+        let t = &mut self.geometry.topology;
+        if let Some(orders) = &mut t.bond_orders {
+            if let Some(properties) = template.properties {
+                orders.extend(properties.bond_orders.unwrap_or_default());
+                fn copy<T: Clone + Default>(dest: &mut Vec<T>, start: usize, values: &[T]) {
+                    if !values.is_empty() {
+                        dest.resize(start + values.len(), T::default());
+                        dest[start..].clone_from_slice(values);
+                    }
+                }
+                copy(&mut t.formal_charges, start, &properties.formal_charges);
+                copy(&mut t.charges, start, &properties.charges);
+                copy(&mut t.names, start, &properties.names);
+                copy(&mut t.sybyl_types, start, &properties.sybyl_types);
+            } else {
+                orders.extend(bond_orders(
+                    &t.elements[start..],
+                    &self.geometry.positions[start..],
+                    &template.bonds,
+                ));
+            }
+            orders.resize(t.bonds.len(), molviz_core::BondOrder::Single);
+        }
         self.geometry.selection = (start..self.geometry.positions.len()).collect();
     }
 
     pub fn mass_center(&self) -> Vec3 {
-        super::super::mass_center(&self.geometry.positions, &self.geometry.elements)
+        super::super::mass_center(&self.geometry.positions, &self.geometry.topology.elements)
     }
     pub fn rotation_about(&self, axis: Vec3) -> f32 {
         self.geometry.rotation_about(axis.normalize_or_zero())
@@ -434,7 +548,7 @@ impl StructureEditor {
         let current = self.internal_value().ok_or("Undefined for these atoms")?;
         let picks = self.selection();
         let mut graph = vec![Vec::new(); self.geometry.positions.len()];
-        for &[a, b] in &self.geometry.bonds {
+        for &[a, b] in &self.geometry.topology.bonds {
             let (a, b) = (a as usize, b as usize);
             graph[a].push(b);
             graph[b].push(a);

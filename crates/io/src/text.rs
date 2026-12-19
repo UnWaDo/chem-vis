@@ -1,16 +1,38 @@
 //! Helpers for line-oriented program output.
 
+#[cfg(any(
+    test,
+    feature = "orca",
+    feature = "gaussian",
+    feature = "md",
+    feature = "lammps"
+))]
 use std::io::{self, BufRead};
 
 /// Lines of a file that may not be valid UTF-8 and may still be being written.
+#[cfg(any(
+    test,
+    feature = "orca",
+    feature = "gaussian",
+    feature = "md",
+    feature = "lammps"
+))]
 pub(crate) struct Lines<R> {
     reader: R,
     buffer: Vec<u8>,
     line: String,
     number: u64,
+    #[cfg(any(feature = "orca", feature = "gaussian"))]
     summary: Option<crate::summary::LogSummary>,
 }
 
+#[cfg(any(
+    test,
+    feature = "orca",
+    feature = "gaussian",
+    feature = "md",
+    feature = "lammps"
+))]
 impl<R: BufRead> Lines<R> {
     pub(crate) fn new(reader: R) -> Self {
         Self {
@@ -18,14 +40,17 @@ impl<R: BufRead> Lines<R> {
             buffer: Vec::new(),
             line: String::new(),
             number: 0,
+            #[cfg(any(feature = "orca", feature = "gaussian"))]
             summary: None,
         }
     }
 
+    #[cfg(any(feature = "orca", feature = "gaussian"))]
     pub(crate) fn with_summary(reader: R, format: crate::Format) -> Self {
         Self { summary: Some(crate::summary::LogSummary::new(format)), ..Self::new(reader) }
     }
 
+    #[cfg(any(feature = "orca", feature = "gaussian"))]
     pub(crate) fn take_summary(&mut self) -> Vec<molviz_core::SummaryBlock> {
         self.summary.take().map_or_else(Vec::new, |summary| summary.finish())
     }
@@ -42,6 +67,7 @@ impl<R: BufRead> Lines<R> {
         self.line.push_str(&String::from_utf8_lossy(&self.buffer));
         self.number += 1;
         let line = self.line.trim_end_matches(['\n', '\r']);
+        #[cfg(any(feature = "orca", feature = "gaussian"))]
         if let Some(summary) = &mut self.summary {
             summary.observe(line, self.number);
         }
@@ -49,6 +75,7 @@ impl<R: BufRead> Lines<R> {
     }
 }
 
+#[cfg(any(feature = "orca", feature = "gaussian"))]
 pub(crate) fn parse_floats<const N: usize>(fields: &[&str]) -> Option<[f32; N]> {
     let mut out = [0.0; N];
     if fields.len() != N {

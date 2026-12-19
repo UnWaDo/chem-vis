@@ -4,9 +4,35 @@ use super::*;
 use glam::Quat;
 use molviz_render::Lighting;
 use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, collections::BTreeSet};
 
 const VERSION: u32 = 1;
 pub const MAX_PRESET_BYTES: usize = 64 * 1024;
+pub const BUILTIN_VIEWS: [(&str, &str, &str); 3] = [
+    (
+        "Print",
+        include_str!("view/print.toml"),
+        "White paper, parallel projection, fine bonds",
+    ),
+    (
+        "Night",
+        include_str!("view/night.toml"),
+        "Dark background, brighter atoms and highlights",
+    ),
+    (
+        "Orbitals",
+        include_str!("view/orbitals.toml"),
+        "Thin sticks and translucent blue and orange surfaces",
+    ),
+];
+
+pub fn builtin_view(name: &str) -> Result<ViewPreset, String> {
+    let (_, data, _) = BUILTIN_VIEWS
+        .iter()
+        .find(|(title, _, _)| *title == name)
+        .ok_or("Unknown built-in view")?;
+    ViewPreset::from_toml(data)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -22,6 +48,12 @@ pub struct Appearance {
     pub bond_color: Option<[u8; 3]>,
     pub element_colors: BTreeMap<String, [u8; 3]>,
     pub element_scales: BTreeMap<String, f32>,
+    pub element_styles: BTreeMap<String, AtomStyle>,
+    pub hidden_elements: BTreeSet<String>,
+    pub unbonded_elements: BTreeSet<String>,
+    /// Scale factors for inferring connectivity. A local value replaces the global value.
+    pub covalent_scale: f32,
+    pub covalent_scales: BTreeMap<String, f32>,
     pub surface: Option<SurfaceStyle>,
 }
 
@@ -39,6 +71,11 @@ impl Default for Appearance {
             bond_color: None,
             element_colors: BTreeMap::new(),
             element_scales: BTreeMap::new(),
+            element_styles: BTreeMap::new(),
+            hidden_elements: BTreeSet::new(),
+            unbonded_elements: BTreeSet::new(),
+            covalent_scale: 1.,
+            covalent_scales: BTreeMap::new(),
             surface: None,
         }
     }
@@ -46,12 +83,55 @@ impl Default for Appearance {
 
 impl Appearance {
     pub fn radius_factor(&self, element: Element) -> f32 {
+        if self.hidden_elements.contains(element.symbol()) {
+            return 0.;
+        }
         self.atom_scale
             * self
                 .element_scales
                 .get(element.symbol())
                 .copied()
                 .unwrap_or(1.)
+    }
+
+    pub fn style_for(&self, element: Element, fallback: AtomStyle) -> AtomStyle {
+        self.element_styles
+            .get(element.symbol())
+            .copied()
+            .unwrap_or(fallback)
+    }
+
+    pub fn covalent_factor(&self, element: Element) -> f32 {
+        self.covalent_scales
+            .get(element.symbol())
+            .copied()
+            .unwrap_or(self.covalent_scale)
+    }
+
+    pub fn custom_limits(&self) -> bool {
+        self.covalent_scale != 1. || !self.covalent_scales.is_empty()
+    }
+
+    pub(super) fn find_bonds(&self, elements: &[Element], positions: &[[f32; 3]]) -> Vec<[u32; 2]> {
+        molviz_core::detect_bonds_with(elements, positions, |e| self.covalent_factor(e))
+    }
+
+    pub fn reset_element(&mut self, symbol: &str) {
+        self.element_styles.remove(symbol);
+        self.hidden_elements.remove(symbol);
+        self.unbonded_elements.remove(symbol);
+        self.element_scales.remove(symbol);
+        self.element_colors.remove(symbol);
+        self.covalent_scales.remove(symbol);
+    }
+
+    pub fn clear_element_overrides(&mut self) {
+        self.element_styles.clear();
+        self.hidden_elements.clear();
+        self.unbonded_elements.clear();
+        self.element_scales.clear();
+        self.element_colors.clear();
+        self.covalent_scales.clear();
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -70,13 +150,26 @@ impl Appearance {
                 .values()
                 .any(|v| !(0.2..=2.5).contains(v))
             || !(0.1..=3.).contains(&self.bond_scale)
+            || !(0.1..=3.).contains(&self.covalent_scale)
+            || self
+                .covalent_scales
+                .values()
+                .any(|v| !(0.1..=3.).contains(v))
             || !(0.6..=2.).contains(&self.label_scale)
         {
             return Err("View size is out of range".into());
         }
-        for key in self.element_colors.keys().chain(self.element_scales.keys()) {
-            if !Element::from_symbol(key)
-                .is_some_and(|e| e.symbol() == key && e != Element::UNKNOWN)
+        for key in self
+            .element_colors
+            .keys()
+            .chain(self.element_scales.keys())
+            .chain(self.element_styles.keys())
+            .chain(&self.hidden_elements)
+            .chain(&self.unbonded_elements)
+            .chain(self.covalent_scales.keys())
+        {
+            if key != Element::UNKNOWN.symbol()
+                && !Element::from_symbol(key).is_some_and(|e| e.symbol() == key)
             {
                 return Err(format!("Unknown element in palette: {key}"));
             }
@@ -127,6 +220,19 @@ impl ViewPreset {
         self.camera.is_some()
     }
 
+    pub fn matches_appearance(&self, viewer: &Viewer) -> bool {
+        let scheme = match viewer.coloring {
+            Coloring::Element => None,
+            Coloring::Charge(i) => viewer.charge_sets().get(i).map(|s| s.scheme.as_str()),
+        };
+        self.style == viewer.style
+            && self.labels == viewer.labels
+            && self.show_cell == viewer.show_cell
+            && self.show_arrows == viewer.show_arrows
+            && self.charge_scheme.as_deref() == scheme
+            && self.appearance == viewer.appearance
+    }
+
     pub fn from_toml(data: &str) -> Result<Self, String> {
         if data.len() > MAX_PRESET_BYTES {
             return Err("View file is too large".into());
@@ -156,7 +262,11 @@ impl Viewer {
             return;
         }
         let old = &self.appearance;
+        let limits_changed = old.covalent_scale != appearance.covalent_scale
+            || old.covalent_scales != appearance.covalent_scales;
         let resized = old.atom_scale != appearance.atom_scale
+            || old.element_styles != appearance.element_styles
+            || old.hidden_elements != appearance.hidden_elements
             || old.element_scales != appearance.element_scales;
         if (resized || old.orthographic != appearance.orthographic)
             && self
@@ -169,6 +279,7 @@ impl Viewer {
         if resized
             || old.bond_scale != appearance.bond_scale
             || old.show_bonds != appearance.show_bonds
+            || old.unbonded_elements != appearance.unbonded_elements
             || old.bond_color != appearance.bond_color
             || old.element_colors != appearance.element_colors
         {
@@ -181,6 +292,9 @@ impl Viewer {
         }
         self.camera.orthographic = appearance.orthographic;
         self.appearance = appearance;
+        if limits_changed {
+            self.rebond();
+        }
     }
 
     pub fn background(&self) -> Option<[u8; 3]> {
@@ -195,7 +309,7 @@ impl Viewer {
             .get(element.symbol())
             .copied()
             .unwrap_or_else(|| {
-                if self.style == AtomStyle::GaussView {
+                if self.appearance.style_for(element, self.style) == AtomStyle::GaussView {
                     gaussview_color(element)
                 } else {
                     element.color()
@@ -210,31 +324,123 @@ impl Viewer {
             .or_else(|| self.style.bond_color())
     }
 
-    pub(super) fn styled_atoms<'a>(
+    pub(super) fn displayed_radius(&self, element: Element, typed: bool) -> f32 {
+        let style = self.appearance.style_for(element, self.style);
+        let radius = if element == Element::UNKNOWN && typed {
+            untyped_radius(style)
+        } else if element == Element::UNKNOWN
+            && !self
+                .appearance
+                .element_styles
+                .contains_key(element.symbol())
+        {
+            style.atom_radius(element).min(UNKNOWN_RADIUS)
+        } else {
+            style.atom_radius(element)
+        };
+        radius * self.appearance.radius_factor(element)
+    }
+
+    pub(super) fn styled_atoms(
         &self,
-        topology: &'a Topology,
+        topology: &Topology,
         charges: Option<&[f32]>,
-    ) -> (Vec<f32>, Vec<[u8; 4]>, &'a [[u32; 2]]) {
-        let (mut radii, mut colors, bonds) = style_atoms(self.style, topology, charges);
-        for (r, &element) in radii.iter_mut().zip(&topology.elements) {
-            *r *= self.appearance.radius_factor(element);
+    ) -> (Vec<f32>, Vec<[u8; 4]>) {
+        let typed = !topology.types.is_empty() && topology.types.len() == topology.elements.len();
+        let radii = topology
+            .elements
+            .iter()
+            .map(|&e| self.displayed_radius(e, typed))
+            .collect();
+        let scale = charges.map(|q| q.iter().fold(0.1_f32, |m, c| m.max(c.abs())));
+        let colors = topology
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(i, &e)| {
+                let [r, g, b] =
+                    if let Some((q, scale)) = charges.and_then(|qs| qs.get(i)).zip(scale) {
+                        charge_color(*q, scale)
+                    } else if e == Element::UNKNOWN
+                        && typed
+                        && !self.appearance.element_colors.contains_key(e.symbol())
+                    {
+                        TYPE_COLORS[topology.types[i] as usize % TYPE_COLORS.len()]
+                    } else {
+                        self.element_color(e)
+                    };
+                [r, g, b, 255]
+            })
+            .collect();
+        (radii, colors)
+    }
+
+    pub(super) fn draws_bond(&self, elements: &[Element], bond: [u32; 2]) -> bool {
+        let a = &self.appearance;
+        a.show_bonds
+            && bond.into_iter().all(|i| {
+                let e = elements[i as usize];
+                a.style_for(e, self.style) != AtomStyle::Spacefill
+                    && !a.hidden_elements.contains(e.symbol())
+                    && !a.unbonded_elements.contains(e.symbol())
+            })
+    }
+
+    /// Keep connection table indices aligned with orders even if only a subset is drawn.
+    pub(super) fn styled_bonds<'a>(
+        &self,
+        t: &'a Topology,
+        positions: &[[f32; 3]],
+    ) -> (Cow<'a, [[u32; 2]]>, Vec<f32>) {
+        let a = &self.appearance;
+        if !a.show_bonds
+            || t.bonds.is_empty()
+            || (self.style == AtomStyle::Spacefill && a.element_styles.is_empty())
+        {
+            return (Cow::Borrowed(&[]), Vec::new());
         }
-        if charges.is_none() && !self.appearance.element_colors.is_empty() {
-            for (color, element) in colors.iter_mut().zip(&topology.elements) {
-                if let Some(rgb) = self.appearance.element_colors.get(element.symbol()) {
-                    color[..3].copy_from_slice(rgb);
+        let filter = !a.element_styles.is_empty()
+            || !a.hidden_elements.is_empty()
+            || !a.unbonded_elements.is_empty();
+        let by_order = self.style.shows_bond_orders()
+            || a.element_styles.values().any(|s| s.shows_bond_orders());
+        if !filter && !by_order {
+            return (Cow::Borrowed(&t.bonds), Vec::new());
+        }
+        let orders = by_order.then(|| {
+            t.bond_orders
+                .as_deref()
+                .map(Cow::Borrowed)
+                .unwrap_or_else(|| Cow::Owned(bond_orders(&t.elements, positions, &t.bonds)))
+        });
+        let mut radii = Vec::new();
+        let mut bonds = Vec::new();
+        for (i, &bond) in t.bonds.iter().enumerate() {
+            if filter {
+                if !self.draws_bond(&t.elements, bond) {
+                    continue;
                 }
+                bonds.push(bond);
+            }
+            if let Some(orders) = &orders {
+                let gv = bond.into_iter().any(|j| {
+                    a.style_for(t.elements[j as usize], self.style)
+                        .shows_bond_orders()
+                });
+                let r = if gv {
+                    AtomStyle::GaussView.bond_radius() * gaussview_thickness(orders[i])
+                } else {
+                    BOND_RADIUS
+                };
+                radii.push(r * a.bond_scale);
             }
         }
-        (
-            radii,
-            colors,
-            if self.appearance.show_bonds {
-                bonds
-            } else {
-                &[]
-            },
-        )
+        let bonds = if filter {
+            Cow::Owned(bonds)
+        } else {
+            Cow::Borrowed(t.bonds.as_slice())
+        };
+        (bonds, radii)
     }
 
     fn reference_frame(&self) -> (Vec3, f32) {
@@ -360,10 +566,32 @@ impl Viewer {
         }
         let mut settings = self.settings.clone();
         settings.default_view = name.map(str::to_owned);
+        settings.default_builtin_view = None;
+        self.commit_views(settings)
+    }
+
+    pub fn default_builtin_view(&self) -> Option<&str> {
+        self.settings.default_builtin_view.as_deref()
+    }
+
+    pub fn set_default_builtin_view(&mut self, name: Option<&str>) -> Result<(), String> {
+        if let Some(name) = name {
+            builtin_view(name)?;
+        }
+        let mut settings = self.settings.clone();
+        settings.default_builtin_view = name.map(str::to_owned);
+        settings.default_view = None;
         self.commit_views(settings)
     }
 
     pub(super) fn restore_default_view(&mut self) {
+        if let Some(name) = self.default_builtin_view() {
+            match builtin_view(name) {
+                Ok(view) => self.apply_view(&view),
+                Err(message) => self.error = Some(message),
+            }
+            return;
+        }
         if let Some(name) = self.default_view() {
             match self.view_preset(name) {
                 Ok(mut view) => {
@@ -411,6 +639,26 @@ mod tests {
     }
 
     #[test]
+    fn startup_builtin_and_same_named_custom_view_are_independent() {
+        let mut v = Viewer::new();
+        let mut appearance = Appearance::default();
+        appearance.element_colors.insert("Og".into(), [1, 2, 3]);
+        appearance.element_scales.insert("Og".into(), 1.65);
+        v.set_appearance(appearance);
+        v.save_view("Print", false).unwrap();
+        v.set_default_builtin_view(Some("Print")).unwrap();
+        v.restore_default_view();
+        assert!(builtin_view("Print").unwrap().matches_appearance(&v));
+        assert!(v.default_view().is_none());
+        v.set_default_view(Some("Print")).unwrap();
+        v.restore_default_view();
+        assert!(v.default_builtin_view().is_none());
+        assert_eq!(v.element_color(Element(118)), [1, 2, 3]);
+        assert_eq!(v.appearance().element_scales["Og"], 1.65);
+    }
+
+    #[cfg(feature = "view")]
+    #[test]
     fn saved_views_survive_restart_and_deleting_the_default_is_persistent() {
         let dir = std::env::temp_dir().join(format!(
             "molviz-view-{}-{}",
@@ -442,6 +690,11 @@ mod tests {
             bond_color: Some([0, 5, 85]),
             element_colors: BTreeMap::from([("C".into(), [33, 88, 111])]),
             element_scales: BTreeMap::from([("C".into(), 1.15)]),
+            element_styles: BTreeMap::from([("X".into(), AtomStyle::Sticks)]),
+            hidden_elements: BTreeSet::from(["H".into()]),
+            unbonded_elements: BTreeSet::from(["O".into()]),
+            covalent_scale: 0.9,
+            covalent_scales: BTreeMap::from([("Fe".into(), 1.12)]),
             surface: Some(SurfaceStyle {
                 opacity: 0.65,
                 ..Default::default()
@@ -487,11 +740,70 @@ mod tests {
     }
 
     #[test]
+    fn individual_model_visibility_and_limits_survive_view_export() {
+        let mut v = Viewer::new();
+        v.open(
+            "x.xyz",
+            Box::new(Cursor::new(
+                b"4\n\nX 0 0 0\nC 0 0 1\nO 0 0 3.2\nH 0 0 4.2\n",
+            )),
+        );
+        assert_eq!(v.num_bonds(), 1);
+        let mut a = Appearance::default();
+        a.element_colors.insert("X".into(), [1, 2, 3]);
+        a.element_scales.insert("X".into(), 1.8);
+        a.element_styles.insert("C".into(), AtomStyle::Spacefill);
+        a.covalent_scales.insert("C".into(), 1.6);
+        a.unbonded_elements.insert("H".into());
+        v.set_appearance(a);
+        assert_eq!(v.num_bonds(), 2);
+        let data = v.capture_view(false).to_toml().unwrap();
+        let preset = ViewPreset::from_toml(&data).unwrap();
+        v.apply_view(&preset);
+        let m = v.molecule.as_ref().unwrap();
+        let (radii, colors) = v.styled_atoms(&m.topology, None);
+        assert_eq!(radii[0], UNKNOWN_RADIUS * 1.8);
+        assert_eq!(colors[0], [1, 2, 3, 255]);
+        assert_eq!(radii[1], Element(6).vdw_radius());
+        assert!(v.styled_bonds(&m.topology, &m.positions).0.is_empty());
+        assert_eq!(v.export_structure().unwrap().bonds.len(), 2);
+        let mut a = v.appearance.clone();
+        a.clear_element_overrides();
+        a.hidden_elements.insert("X".into());
+        v.set_appearance(a);
+        assert_eq!(v.num_bonds(), 1);
+        assert_eq!(v.displayed_radius(Element::UNKNOWN, false), 0.);
+        assert_eq!(pick_atom(&[[0.; 3]], &[0.], Vec3::Z, -Vec3::Z), None);
+    }
+
+    #[test]
+    fn filtering_bonds_keeps_original_order_indices() {
+        let mut t = Topology::new(
+            vec![Element(1), Element(6), Element(7)],
+            vec![[0, 1], [1, 2]],
+        );
+        t.bond_orders = Some(vec![
+            molviz_core::BondOrder::Single,
+            molviz_core::BondOrder::Triple,
+        ]);
+        let mut v = Viewer::new();
+        v.set_style(AtomStyle::GaussView);
+        v.appearance.unbonded_elements.insert("H".into());
+        let (bonds, widths) = v.styled_bonds(&t, &[[0.; 3]; 3]);
+        assert_eq!(&*bonds, &[[1, 2]]);
+        assert_eq!(
+            widths,
+            [AtomStyle::GaussView.bond_radius()
+                * gaussview_thickness(molviz_core::BondOrder::Triple)]
+        );
+    }
+
+    #[test]
     fn view_changes_drawn_bonds_and_palette_without_mutating_topology_or_charge_colors() {
         let mut v = pair(0., 0.7);
         let t = v.molecule.as_ref().unwrap().topology.clone();
         let before = v.styled_atoms(&t, None);
-        assert_eq!(before.2.len(), 1);
+        assert_eq!(v.styled_bonds(&t, &[[0.; 3]; 2]).0.len(), 1);
         let mut a = Appearance {
             atom_scale: 1.75,
             show_bonds: false,
@@ -500,7 +812,8 @@ mod tests {
         a.element_colors.insert("C".into(), [1, 2, 3]);
         a.element_scales.insert("C".into(), 0.75);
         v.set_appearance(a);
-        let (radii, colors, bonds) = v.styled_atoms(&t, None);
+        let (radii, colors) = v.styled_atoms(&t, None);
+        let (bonds, _) = v.styled_bonds(&t, &[[0.; 3]; 2]);
         assert_eq!(radii[0], before.0[0] * (1.75 * 0.75));
         assert_eq!(colors[0], [1, 2, 3, 255]);
         assert!(bonds.is_empty());

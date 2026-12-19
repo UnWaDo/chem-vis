@@ -33,8 +33,10 @@ public class MainActivity extends NativeActivity {
     private static final int PICK_FILE = 1;
     private static final int PICK_FOLDER = 2;
     private static final int PICK_CUBE = 3;
-    private static final int SAVE_XYZ = 4;
-    private String pendingXyz;
+    private static final int SAVE_EXPORT = 4;
+    private static final int PICK_EXTENSION = 5;
+    private String extensionId;
+    private String pendingExport;
     private int cubeGeneration;
     /** A larger tree is listed in part, so that the app stays usable. */
     private static final int MAX_FILES = 20000;
@@ -43,6 +45,7 @@ public class MainActivity extends NativeActivity {
     private static native void onInsets(int left, int top, int right, int bottom);
 
     private static native void onFileReady(String path);
+    private static native void onExtensionReady(String id, String path, String error);
     private static native void onCubeReady(String path, String name, int generation);
 
     private static native void onClipboard(String text);
@@ -100,21 +103,58 @@ public class MainActivity extends NativeActivity {
     /** Called from Rust for the Open button. */
     public void pickFile() { pickDocument(PICK_FILE); }
 
-    public void saveXyz(String text) {
+    public void saveFile(String filename, String text) {
         runOnUiThread(() -> {
-            if (pendingXyz != null) return;
-            pendingXyz = text;
+            if (pendingExport != null) return;
+            pendingExport = text;
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType("chemical/x-xyz");
-            intent.putExtra(Intent.EXTRA_TITLE, "structure.xyz");
+            String type = "application/octet-stream";
+            if (filename.endsWith(".xyz")) type = "chemical/x-xyz";
+            if (filename.endsWith(".sdf")) type = "chemical/x-mdl-sdfile";
+            if (filename.endsWith(".mol")) type = "chemical/x-mdl-molfile";
+            if (filename.endsWith(".mol2")) type = "chemical/x-mol2";
+            if (filename.endsWith(".pdb")) type = "chemical/x-pdb";
+            intent.setType(type);
+            intent.putExtra(Intent.EXTRA_TITLE, filename);
             try {
-                startActivityForResult(intent, SAVE_XYZ);
+                startActivityForResult(intent, SAVE_EXPORT);
             } catch (Exception e) {
-                pendingXyz = null;
-                onFileFailed("Cannot save XYZ: " + e.getMessage());
+                pendingExport = null;
+                onFileFailed("Cannot save file: " + e.getMessage());
             }
         });
+    }
+
+    public void pickExtension(String id) {
+        extensionId = id;
+        pickDocument(PICK_EXTENSION);
+    }
+
+    private void readExtension(Uri uri, String id) {
+        new Thread(() -> {
+            File target = null;
+            int limit = (id.isEmpty() ? 2 : 8) << 20;
+            try {
+                target = File.createTempFile("module-", ".bin", getCacheDir());
+                try (InputStream in = getContentResolver().openInputStream(uri);
+                     OutputStream out = new FileOutputStream(target)) {
+                    if (in == null) throw new java.io.IOException("No input stream");
+                    byte[] buffer = new byte[1 << 16];
+                    int total = 0;
+                    for (int read; (read = in.read(buffer)) > 0; ) {
+                        total += read;
+                        if (total > limit) throw new java.io.IOException("File exceeds " + (limit >> 20) + " MiB");
+                        out.write(buffer, 0, read);
+                    }
+                }
+                onExtensionReady(id, target.getPath(), "");
+            } catch (Exception e) {
+                onExtensionReady(id, "", e.toString());
+            } finally {
+                if (target != null) target.delete();
+            }
+        }).start();
     }
 
     public void pickCube(String generation) {
@@ -165,12 +205,12 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == SAVE_XYZ) {
-            String text = pendingXyz;
-            pendingXyz = null;
+        if (request == SAVE_EXPORT) {
+            String text = pendingExport;
+            pendingExport = null;
             if (result == RESULT_OK && data != null && data.getData() != null) {
                 if (text == null) {
-                    onFileFailed("XYZ export interrupted. Save the structure again.");
+                    onFileFailed("Export interrupted. Save the structure again.");
                     return;
                 }
                 Uri uri = data.getData();
@@ -179,7 +219,7 @@ public class MainActivity extends NativeActivity {
                         if (out == null) throw new java.io.IOException("Cannot open document");
                         out.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
                     } catch (Exception e) {
-                        onFileFailed("Cannot save XYZ: " + e.getMessage());
+                        onFileFailed("Cannot save file: " + e.getMessage());
                     }
                 }).start();
             }
@@ -190,6 +230,9 @@ public class MainActivity extends NativeActivity {
         }
         if (request == PICK_FILE) {
             copyAndOpen(data.getData());
+        } else if (request == PICK_EXTENSION && extensionId != null) {
+            readExtension(data.getData(), extensionId);
+            extensionId = null;
         } else if (request == PICK_CUBE) {
             copyDocument(data.getData(), true, cubeGeneration);
         } else if (request == PICK_FOLDER) {

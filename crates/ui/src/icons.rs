@@ -4,6 +4,7 @@ use super::*;
 use egui::{Shape, Stroke, StrokeKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(all(feature = "view", feature = "editor")), allow(dead_code))]
 pub(super) enum Icon {
     Down,
     Back,
@@ -35,16 +36,28 @@ pub(super) enum Icon {
     Undo,
     Redo,
     Delete,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     Calculate,
     Energy,
     Orbitals,
     Vibrations,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     Optimize,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     Play,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     Stop,
     Reset,
     Previous,
@@ -53,6 +66,7 @@ pub(super) enum Icon {
     Axes,
     Star,
     Source,
+    Settings,
 }
 
 impl Icon {
@@ -128,6 +142,17 @@ impl Icon {
             ));
         };
         match self {
+            Settings => {
+                ring(10., 10., 2.5);
+                let teeth = (0..=32)
+                    .map(|i| {
+                        let angle = (i as f32 - 0.5) * std::f32::consts::TAU / 32.;
+                        let radius = if i % 4 < 2 { 9. } else { 6.6 };
+                        p(10. + radius * angle.cos(), 10. + radius * angle.sin())
+                    })
+                    .collect();
+                painter.add(Shape::line(teeth, pen));
+            }
             Down => path(&[(3., 7.), (10., 14.), (17., 7.)]),
             Back => {
                 path(&[(9., 3.), (2., 10.), (9., 17.)]);
@@ -371,7 +396,10 @@ impl Icon {
                 line(8., 8., 8., 15.);
                 line(12., 8., 12., 15.);
             }
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             Calculate => {
                 line(6., 2., 14., 2.);
                 path(&[
@@ -418,7 +446,10 @@ impl Icon {
                 (17., 10.),
                 (20., 10.),
             ]),
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             Optimize => {
                 path(&[
                     (1., 4.),
@@ -432,7 +463,10 @@ impl Icon {
                 line(10., 1., 10., 11.);
                 path(&[(6., 7.), (10., 11.), (14., 7.)]);
             }
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             Play => {
                 painter.add(Shape::convex_polygon(
                     vec![p(4., 2.), p(17., 10.), p(4., 18.)],
@@ -440,7 +474,10 @@ impl Icon {
                     Stroke::NONE,
                 ));
             }
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             Stop => {
                 painter.rect_filled(area(3., 3., 14., 14.), 2., ink);
             }
@@ -483,6 +520,7 @@ impl Icon {
     }
 }
 
+#[cfg(feature = "editor")]
 pub(super) fn drop_button(label: &str) -> egui::Button<'static> {
     egui::Button::new((label.to_owned(), Icon::Down.shape(10.)))
         .gap(4.)

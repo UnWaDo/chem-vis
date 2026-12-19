@@ -1,5 +1,5 @@
-import init, {start, BrowserProject, add_cube, open_file, open_error} from "./molviz_web.js";
-import {listRemote, readRemote} from "./webdav.js";
+import init, {start, BrowserProject, add_cube, extension_file, open_file, open_error} from "./molviz_web.js";
+import {archiveUrl, listRemote, readRemote} from "./webdav.js";
 
 let database;
 function db() {
@@ -80,6 +80,7 @@ async function openProject(key, name, entries, head, load, id) {
       if (id !== selection) return;
       const bytes = await head(entry, length);
       entry.included = source.add(entry.path, entry.size ?? entry.file?.size ?? Number.MAX_SAFE_INTEGER, new Uint8Array(bytes));
+      entry.prefetch = entry.included && source.should_prefetch(entry.path);
     }
     if (id === selection) {
       transferred = true;
@@ -108,6 +109,23 @@ async function local(entries, folder, id) {
   }
 }
 
+function accessFailed(error) {
+  return error instanceof TypeError || error?.name === "TimeoutError";
+}
+
+function showDavHelp(link) {
+  // A denied preflight and a network error are intentionally indistinguishable
+  // to fetch. Offer a user-initiated download, never a third-party proxy.
+  const help = document.querySelector("#dav-help");
+  const download = help.querySelector("a");
+  const archive = archiveUrl(link);
+  download.hidden = !archive;
+  if (archive) download.href = archive;
+  else download.removeAttribute("href");
+  help.querySelector("code").textContent = location.origin;
+  if (!help.open) help.showModal();
+}
+
 async function openRemote(key, name, entries, access, id) {
   const byPath = new Map(entries.map(e => [e.path, e]));
   const downloads = new Map();
@@ -115,7 +133,7 @@ async function openRemote(key, name, entries, access, id) {
     const cacheKey = [key, entry.path, entry.cacheVersion];
     const cached = await record("files", cacheKey).catch(() => null);
     if (cached) return cached;
-    if (!access) throw new Error(entry.path + " has not been cached. Reconnect with Open → Link.");
+    if (!access) throw new Error(entry.path + " has not been cached. Reconnect with File > Open link.");
     const bytes = await readRemote(access, entry);
     await record("files", cacheKey, bytes).catch(() => {});
     return bytes;
@@ -131,7 +149,15 @@ async function openRemote(key, name, entries, access, id) {
     const bytes = await readRemote(access, entry, entry.path === ".molviz/project.toml" ? 1 << 20 : length);
     entry.head = bytes;
     return bytes;
-  }, path => body(byPath.get(path)), id);
+  }, async path => {
+    try {
+      return await body(byPath.get(path));
+    } catch (error) {
+      // Lazy file loads can fail even after a successful PROPFIND and range read.
+      if (access && selection === id && accessFailed(error)) showDavHelp(access.link);
+      throw error;
+    }
+  }, id);
   return body;
 }
 
@@ -142,19 +168,22 @@ async function connect(link, url, user, password, id) {
   }
   const name = new URL(link).hostname + " · " + (new URL(link).pathname.split("/").filter(Boolean).pop() || "/");
   const key = "browser://dav/" + encodeURIComponent(user) + "/" + encodeURIComponent(parsed.href) + "/" + name;
-  const access = {url: parsed, user, password};
-  let entries;
-  try {
-    entries = await listRemote(access);
-  } catch (error) {
-    if (error instanceof TypeError || error.name === "TimeoutError") {
-      const cached = session.get(key) ?? await record("projects", key).catch(() => null);
-      if (cached) return reopen(key, id);
-      throw new Error("Cannot reach WebDAV. Check the connection and whether the server permits this site's origin (CORS).");
-    }
-    throw error;
-  }
+  const access = {url: parsed, user, password, link};
   const previous = session.get(key) ?? await record("projects", key).catch(() => null);
+  try {
+    await loadRemote(key, name, access, previous, id);
+  } catch (error) {
+    if (selection !== id) return;
+    if (!accessFailed(error)) throw error;
+    if (previous) return reopen(key, id);
+    showDavHelp(link);
+    open_error("WebDAV unavailable. Check the connection or open a downloaded file.");
+  }
+}
+
+async function loadRemote(key, name, access, previous, id) {
+  const entries = await listRemote(access);
+  if (selection !== id) return;
   const oldEntries = new Map(previous?.entries.map(e => [e.path, e]));
   const revision = crypto.randomUUID();
   for (const entry of entries) {
@@ -169,7 +198,7 @@ async function connect(link, url, user, password, id) {
   let budget = 256 << 20;
   for (const entry of entries) {
     if (selection !== id) break;
-    if (entry.included && entry.size > entry.head.byteLength && entry.size <= (32 << 20) && entry.size <= budget) {
+    if (entry.prefetch && entry.size > entry.head.byteLength && entry.size <= (32 << 20) && entry.size <= budget) {
       budget -= entry.size;
       await body(entry).catch(() => {});
     }
@@ -204,6 +233,12 @@ async function main() {
   const canvas = document.querySelector("#viewer");
   const picker = document.querySelector("#picker");
   const folder = document.querySelector("#folder");
+  const davHelp = document.querySelector("#dav-help");
+  davHelp.querySelector("#dav-pick").onclick = () => {
+    davHelp.close();
+    picker.click();
+  };
+  davHelp.querySelector("#dav-close").onclick = () => davHelp.close();
   await init();
   const cubes=document.querySelector("#cubes");
   let cubeGeneration=0;
@@ -213,10 +248,28 @@ async function main() {
     try{ for(const f of files) add_cube(generation,f.name,new Uint8Array(await f.arrayBuffer())); }
     catch(error){open_error(String(error));}
   };
-  await start(canvas, picker, folder, generation=>{cubeGeneration=generation;cubes.click();}, openRecent, openLink,
+  const extension = document.querySelector("#extension");
+  const pickExtension = (id, suffix) => {
+    extension.value = "";
+    extension.accept = "." + suffix;
+    extension.onchange = async () => {
+      const file = extension.files[0];
+      if (!file) return;
+      const limit = id ? 8 : 2;
+      try {
+        if (file.size > limit * 1024 * 1024) throw new Error("File exceeds " + limit + " MiB");
+        extension_file(id, new Uint8Array(await file.arrayBuffer()));
+      } catch (error) {
+        extension_file(id, new Uint8Array(), String(error));
+      }
+    };
+    extension.click();
+  };
+  await start(canvas, picker, folder, generation=>{cubeGeneration=generation;cubes.click();}, pickExtension, openRecent, openLink,
     (text, filename = "project.toml") => {
       const anchor = document.createElement("a");
-      const type = filename.endsWith(".xyz") ? "chemical/x-xyz" : "application/toml";
+      const type = ({"xyz":"chemical/x-xyz", "sdf":"chemical/x-mdl-sdfile", "mol":"chemical/x-mdl-molfile",
+        "mol2":"chemical/x-mol2", "pdb":"chemical/x-pdb", "toml":"application/toml"})[filename.split(".").pop().toLowerCase()] ?? "text/plain";
       anchor.href = URL.createObjectURL(new Blob([text], {type}));
       anchor.download = filename;
       anchor.click();

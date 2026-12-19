@@ -6,20 +6,88 @@ use molviz_core::{
     CalcResult, Element, Frame, SourceError, Topology, TrajectorySource, detect_bonds,
 };
 use molviz_vfs::ReadSeek;
+use regex::{Regex, RegexBuilder};
 
 use crate::ParseError;
 use crate::text::comment_energy;
+
+/// Reuse the index of the open file. The pattern runs on the complete comment
+/// line, even when the structure list only displays its first few characters.
+pub fn xyz_energies(
+    source: &dyn TrajectorySource,
+    pattern: Option<&str>,
+    per_hartree: f64,
+) -> Result<Vec<f64>, String> {
+    if source.record_format() != Some("XYZ") {
+        return Err("Energy patterns apply to XYZ comments only".into());
+    }
+    if !per_hartree.is_finite() || per_hartree <= 0. {
+        return Err("Invalid energy unit".into());
+    }
+    let rule = pattern.map(EnergyPattern::compile).transpose()?;
+    (0..source.num_frames())
+        .map(|i| {
+            let (_, comment) = source.record_info(i).ok_or("Missing XYZ record")?;
+            let eh = match &rule {
+                Some(r) => r.value(comment).map(|v| v / per_hartree),
+                None => comment_energy(comment),
+            };
+            Ok(eh.filter(|v| v.is_finite()).unwrap_or(f64::NAN))
+        })
+        .collect()
+}
+
+struct EnergyPattern {
+    regex: Regex,
+    group: usize,
+}
+
+pub fn validate_xyz_pattern(pattern: &str) -> Result<(), String> {
+    EnergyPattern::compile(pattern).map(|_| ())
+}
+
+impl EnergyPattern {
+    fn compile(pattern: &str) -> Result<Self, String> {
+        if pattern.trim().is_empty() || pattern.len() > 4096 {
+            return Err("Enter a regular expression of 1–4096 bytes".into());
+        }
+        let regex = RegexBuilder::new(pattern)
+            .size_limit(1 << 20)
+            .dfa_size_limit(1 << 20)
+            .nest_limit(64)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let group = regex
+            .capture_names()
+            .position(|name| name == Some("energy"))
+            .unwrap_or(usize::from(regex.captures_len() > 1));
+        Ok(Self { regex, group })
+    }
+
+    fn value(&self, line: &str) -> Option<f64> {
+        let hit = self.regex.captures(line)?.get(self.group)?.as_str().trim();
+        // Fortran double precision exponents are common in simulation output.
+        hit.replace(['D', 'd'], "e")
+            .replace(',', ".")
+            .replace('−', "-")
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+    }
+}
 
 /// Where a frame is in the file, from its atom count line to the end of its last atom line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FrameSpan {
     offset: u64,
     len: u64,
+    line: u64,
+    atoms: usize,
 }
 
 struct Index {
-    num_atoms: usize,
     frames: Vec<FrameSpan>,
+    comments: Vec<String>,
     /// From the comment lines, NaN where a comment has none.
     energies: Vec<f64>,
 }
@@ -43,7 +111,7 @@ pub(crate) fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError
 
     let mut source = XyzSource {
         file,
-        num_atoms: index.num_atoms,
+        comments: index.comments,
         frames: index.frames,
     };
     let (elements, frame) = source.parse_span(first)?;
@@ -55,11 +123,12 @@ pub(crate) fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError
 }
 
 /// Records where the frames are without parsing atoms. Stops at the first thing that is not a
-/// complete frame of the same size, so a file cut off by a running job keeps what was written.
+/// complete frame, so a file cut off by a running job keeps what was written.
 fn build_index(reader: &mut impl BufRead) -> Result<Index, ParseError> {
     let mut frames = Vec::new();
     let mut energies = Vec::new();
-    let mut num_atoms = 0;
+    let mut comments = Vec::new();
+    let mut line_number = 0;
     let mut line = Vec::new();
     let mut position = 0_u64;
 
@@ -70,50 +139,57 @@ fn build_index(reader: &mut impl BufRead) -> Result<Index, ParseError> {
             break;
         }
         let offset = position;
+        line_number += 1;
+        let start = line_number;
         position += read as u64;
         let text = String::from_utf8_lossy(&line);
         if text.trim().is_empty() {
             continue;
         }
         let count = match parse_count(&text) {
-            Some(count) if count > 0 && (frames.is_empty() || count == num_atoms) => count,
+            Some(count) if count > 0 => count,
             _ => break,
         };
 
         // The comment line and then the atom lines.
         let mut energy = f64::NAN;
+        let mut comment = String::new();
         for remaining in (0..=count).rev() {
             line.clear();
             let read = reader.read_until(b'\n', &mut line)?;
             position += read as u64;
+            line_number += 1;
             if remaining == count {
-                energy = comment_energy(&String::from_utf8_lossy(&line)).unwrap_or(f64::NAN);
+                let raw = String::from_utf8_lossy(&line);
+                energy = comment_energy(&raw).unwrap_or(f64::NAN);
+                comment = raw.trim_end_matches(['\r', '\n']).to_owned();
             }
             if line.last() != Some(&b'\n') {
-                // A hand-written file may lack the final newline. In a trajectory that line is
-                // far more likely to be cut in the middle of a number.
+                // A complete last record need not end in a newline.
                 let parses = parse_atom(&String::from_utf8_lossy(&line)).is_some();
-                if remaining > 0 || !frames.is_empty() || !parses {
+                if remaining > 0 || !parses {
                     break 'frames;
                 }
             }
         }
-        num_atoms = count;
+        comments.push(comment);
         frames.push(FrameSpan {
             offset,
             len: position - offset,
+            line: start,
+            atoms: count,
         });
         energies.push(energy);
     }
     Ok(Index {
-        num_atoms,
+        comments,
         frames,
         energies,
     })
 }
 
 fn parse_count(line: &str) -> Option<usize> {
-    line.trim().parse().ok()
+    line.trim_start_matches('\u{feff}').trim().parse().ok()
 }
 
 fn parse_atom(line: &str) -> Option<(Element, [f32; 3])> {
@@ -133,7 +209,7 @@ fn parse_atom(line: &str) -> Option<(Element, [f32; 3])> {
 
 struct XyzSource {
     file: Box<dyn ReadSeek>,
-    num_atoms: usize,
+    comments: Vec<String>,
     frames: Vec<FrameSpan>,
 }
 
@@ -148,15 +224,18 @@ impl XyzSource {
         let _count = lines.next();
         let comment = lines.next().map_or("", |(_, line)| line).trim().to_owned();
 
-        let mut elements = Vec::with_capacity(self.num_atoms);
-        let mut positions = Vec::with_capacity(self.num_atoms);
-        for (number, line) in lines.take(self.num_atoms) {
+        let mut elements = Vec::with_capacity(span.atoms);
+        let mut positions = Vec::with_capacity(span.atoms);
+        for (number, line) in lines.take(span.atoms) {
             let (element, position) = parse_atom(line).ok_or_else(|| ParseError::Malformed {
-                line: number as u64 + 1,
+                line: span.line + number as u64,
                 message: format!("expected an atom, found \"{}\"", line.trim()),
             })?;
             elements.push(element);
             positions.push(position);
+        }
+        if positions.len() != span.atoms {
+            return Err(ParseError::Data("XYZ record changed while reading".into()));
         }
         Ok((
             elements,
@@ -171,7 +250,7 @@ impl XyzSource {
 
 impl TrajectorySource for XyzSource {
     fn num_atoms(&self) -> usize {
-        self.num_atoms
+        self.frames[0].atoms
     }
 
     fn num_frames(&self) -> usize {
@@ -181,6 +260,19 @@ impl TrajectorySource for XyzSource {
     fn read_frame(&mut self, index: usize) -> Result<Frame, SourceError> {
         let span = *self.frames.get(index).ok_or("no such frame")?;
         Ok(self.parse_span(span)?.1)
+    }
+
+    fn read_record(&mut self, index: usize) -> Result<(Frame, Option<Topology>), SourceError> {
+        let span = *self.frames.get(index).ok_or("no such frame")?;
+        let (elements, frame) = self.parse_span(span)?;
+        Ok((frame, Some(Topology::new(elements, Vec::new()))))
+    }
+
+    fn record_format(&self) -> Option<&'static str> {
+        Some("XYZ")
+    }
+    fn record_info(&self, index: usize) -> Option<(u64, &str)> {
+        Some((self.frames.get(index)?.line, self.comments.get(index)?))
     }
 }
 
@@ -198,6 +290,40 @@ mod tests {
 
     fn num_frames(text: &str) -> usize {
         parse(text).map_or(0, |result| result.trajectory.num_frames())
+    }
+
+    #[test]
+    fn energy_pattern_accepts_group_names_units_and_whole_matches() {
+        let text = format!(
+            "1\n  step 1 PES=-2.5D+01 eV\r\nC 0 0 0\n1\nmissing\nH 0 1 0\n1\n{}PES=+1,5\nH 2 0 0",
+            "a".repeat(900)
+        );
+        let result = parse(&text).unwrap();
+        let src = result.trajectory.as_ref();
+        let e = xyz_energies(src, Some(r"(?:step (\d+) )?PES=(?<energy>\S+)"), 2.0).unwrap();
+        assert_eq!(e[0], -12.5);
+        assert!(e[1].is_nan());
+        assert_eq!(e[2], 0.75);
+        assert_eq!(
+            xyz_energies(src, Some(r"^  step \d+ PES=(\S+)"), 1.).unwrap()[0],
+            -25.
+        );
+        assert_eq!(
+            xyz_energies(src, Some(r"-\d+\.\d+D\+\d+"), 1.).unwrap()[0],
+            -25.
+        );
+        for bad in ["", "(", "a{99999999}", r"(?<=E=)\S+"] {
+            assert!(xyz_energies(src, Some(bad), 1.).is_err(), "{bad}");
+        }
+        assert!(
+            xyz_energies(src, Some("PES"), 1.)
+                .unwrap()
+                .iter()
+                .all(|v| v.is_nan())
+        );
+        for bad in ["NaN", "inf", "1e450", "1,23,4"] {
+            assert_eq!(EnergyPattern::compile(".+").unwrap().value(bad), None);
+        }
     }
 
     #[test]
@@ -261,8 +387,16 @@ mod tests {
     }
 
     #[test]
-    fn frame_of_a_different_size_ends_the_trajectory() {
-        assert_eq!(num_frames(&format!("{WATER}1\nother\nC 0 0 0\n")), 1);
+    fn mixed_structures_have_absolute_line_numbers_and_comments() {
+        let mut parsed = parse(&format!("\n{WATER}\n1\r\nother\r\nC 0 0 0")).unwrap();
+        let source = &mut parsed.trajectory;
+        assert_eq!(source.num_frames(), 2);
+        assert_eq!(source.record_info(0), Some((2, "water")));
+        assert_eq!(source.record_info(1), Some((8, "other")));
+        assert_eq!(
+            source.read_record(1).unwrap().1.unwrap().elements,
+            [Element(6)]
+        );
     }
 
     #[test]
@@ -323,8 +457,15 @@ mod tests {
             let frames = num_frames(&text[..end]);
             if end <= last_atom {
                 assert_eq!(frames, 0, "cut at {end}");
-            } else if end >= WATER.len() {
+            } else if (WATER.len()..=WATER.len() + last_atom).contains(&end) {
                 assert_eq!(frames, 1, "cut at {end}");
+            } else if end > WATER.len() + last_atom {
+                let last = &text[WATER.len() + last_atom + 1..end];
+                assert_eq!(
+                    frames,
+                    1 + usize::from(parse_atom(last).is_some()),
+                    "cut at {end}"
+                );
             }
         }
         assert_eq!(num_frames(&text), 2);

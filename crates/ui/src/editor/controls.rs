@@ -5,8 +5,9 @@ impl EditorPane {
     pub(super) fn toolbar(
         &mut self,
         ui: &mut egui::Ui,
-        save: &mut Option<SaveXyz>,
         touch: bool,
+        controls: &Controls,
+        modules: &molviz_app::modules::Selection,
     ) -> Exit {
         let width = ui.available_width();
         let web_icon = cfg!(target_arch = "wasm32") && !touch;
@@ -19,17 +20,6 @@ impl EditorPane {
         let mut exit = Exit::Stay;
         ui.horizontal(|ui| {
             MenuButton::from_button(Icon::Edit.menu("Editor")).ui(ui, |ui| {
-                if ui
-                    .add_enabled(
-                        !self.model.is_empty(),
-                        Icon::OpenViewer.button("Open in Viewer"),
-                    )
-                    .on_hover_text("View this draft as XYZ without saving a file")
-                    .clicked()
-                {
-                    exit = Exit::ViewXyz;
-                    ui.close();
-                }
                 if ui.add(Icon::Back.button("Back to original")).clicked() {
                     self.finish();
                     self.confirm_close = self.model.modified();
@@ -39,40 +29,61 @@ impl EditorPane {
                     ui.close();
                 }
                 ui.separator();
-                if ui
-                    .add(Icon::Group.button("Select all"))
-                    .on_hover_text("Ctrl+A")
-                    .clicked()
+                if (width <= 400. || self.tool.tab() != Tab::Select)
+                    && ui
+                        .add(Icon::Group.button("Select all"))
+                        .on_hover_text(controls.hint(Action::SelectAll, "Select all"))
+                        .clicked()
                 {
                     self.select_all();
                     ui.close();
                 }
-                if ui.add(Icon::View.tab("View", self.view_open)).clicked() {
+                if modules.enabled(Builtin::View)
+                    && !(width >= 745. || narrow && width >= 375.)
+                    && ui
+                        .add(Icon::View.tab("View", self.view_open))
+                        .on_hover_text(controls.hint(Action::View, "View panel"))
+                        .clicked()
+                {
                     self.view_open = !self.view_open;
                     ui.close();
                 }
-                if ui
-                    .add(Icon::Fit.button("Fit"))
-                    .on_hover_text("Space")
-                    .clicked()
-                {
-                    self.fit = true;
-                    ui.close();
-                }
-                if let Some(save) = save
+                if !(narrow && width >= 340. || width >= 680.)
                     && ui
-                        .add_enabled(!self.model.is_empty(), Icon::Save.button("Save XYZ…"))
+                        .add_enabled(!self.model.is_empty(), Icon::Save.button("Export…"))
+                        .on_hover_text(controls.hint(Action::Export, "Export structure"))
                         .clicked()
                 {
-                    self.finish();
-                    save(&self.model.xyz());
+                    exit = Exit::Export;
+                    ui.close();
+                }
+                if ui
+                    .add(Icon::Settings.button("Settings"))
+                    .on_hover_text(controls.hint(Action::Settings, "Settings"))
+                    .clicked()
+                {
+                    exit = Exit::Preferences;
                     ui.close();
                 }
             });
-            if history_button(ui, false, self.model.can_undo() || self.is_animating()).clicked() {
+            if history_button(
+                ui,
+                false,
+                self.model.can_undo() || self.is_animating(),
+                controls,
+            )
+            .clicked()
+            {
                 self.history(false);
             }
-            if history_button(ui, true, self.model.can_redo() && !self.is_animating()).clicked() {
+            if history_button(
+                ui,
+                true,
+                self.model.can_redo() && !self.is_animating(),
+                controls,
+            )
+            .clicked()
+            {
                 self.history(true);
             }
             if !narrow {
@@ -94,42 +105,45 @@ impl EditorPane {
                 {
                     exit = Exit::ViewXyz;
                 }
-                if let Some(save) = save
-                    && (narrow && width >= 340. || width >= 680.)
+                if (narrow && width >= 340. || width >= 680.)
                     && ui
                         .add_enabled(
                             !self.model.is_empty(),
-                            Icon::Save.button(if width >= 910. { "Save XYZ" } else { "" }),
+                            Icon::Save.button(if width >= 910. { "Export" } else { "" }),
                         )
-                        .accessible_name("Save XYZ")
-                        .on_hover_text("Save XYZ…")
+                        .accessible_name("Export")
+                        .on_hover_text(controls.hint(Action::Export, "Export structure"))
                         .clicked()
                 {
-                    self.finish();
-                    save(&self.model.xyz());
+                    exit = Exit::Export;
                 }
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-                if ui
-                    .add_enabled(
-                        !self.model.is_empty() || self.calculation_active,
-                        Icon::Calculate
-                            .button(if width < 960. {
-                                ""
-                            } else if self.calculation_active {
-                                "Running"
-                            } else {
-                                "Calculate"
-                            })
-                            .selected(self.calculation_active),
-                    )
-                    .accessible_name("Calculate")
-                    .on_hover_text("Run xTB on this draft")
-                    .clicked()
+                #[cfg(all(
+                    feature = "calculation",
+                    not(any(target_arch = "wasm32", target_os = "android"))
+                ))]
+                if modules.enabled(Builtin::Calculation)
+                    && ui
+                        .add_enabled(
+                            !self.model.is_empty() || self.calculation_active,
+                            Icon::Calculate
+                                .button(if width < 960. {
+                                    ""
+                                } else if self.calculation_active {
+                                    "Running"
+                                } else {
+                                    "Calculate"
+                                })
+                                .selected(self.calculation_active),
+                        )
+                        .accessible_name("Calculate")
+                        .on_hover_text("Run xTB on this draft")
+                        .clicked()
                 {
                     self.finish();
                     self.calculate = true;
                 }
-                if (width >= 745. || narrow && width >= 375.)
+                if modules.enabled(Builtin::View)
+                    && (width >= 745. || narrow && width >= 375.)
                     && ui
                         .add(
                             Icon::View
@@ -142,7 +156,10 @@ impl EditorPane {
                 {
                     self.view_open = !self.view_open;
                 }
-                if Icon::Fit.action(ui, "Fit to view · Space").clicked() {
+                if Icon::Fit
+                    .action(ui, &controls.hint(Action::Fit, "Fit to window"))
+                    .clicked()
+                {
                     self.fit = true;
                 }
             });
@@ -259,12 +276,7 @@ impl EditorPane {
                     self.choose(tool);
                 }
             }
-            if width > 400.
-                && ui
-                    .button("All")
-                    .on_hover_text("Select all · Ctrl+A")
-                    .clicked()
-            {
+            if width > 400. && ui.button("All").on_hover_text("Select all atoms").clicked() {
                 self.select_all();
             }
             if self.tool == Tool::Branch {
@@ -328,6 +340,7 @@ impl EditorPane {
                     });
                 }).0.on_hover_text("Click empty space to place, an atom to attach, or a terminal H to replace it");
             }
+            self.library_buttons(ui);
         });
     }
 
@@ -335,7 +348,7 @@ impl EditorPane {
         let selected = if rotation {
             self.rotation_axis
         } else {
-            self.axis
+            self.effective_axis(ui)
         };
         let tip = if rotation {
             "Rotation axis through the center of mass"
@@ -389,6 +402,18 @@ impl EditorPane {
                     self.message = None;
                     ui.close();
                 }
+                if ui
+                    .button("Normal to three atoms…")
+                    .on_hover_text(
+                        "Pick three atoms to define a plane. The guide is perpendicular to it.",
+                    )
+                    .clicked()
+                {
+                    self.finish();
+                    self.guide_input = GuideInput::PlaneFirst;
+                    self.message = None;
+                    ui.close();
+                }
                 if ui.button("Enter vector…").clicked() {
                     self.finish();
                     if self.guide != Vec3::ZERO {
@@ -427,6 +452,15 @@ impl EditorPane {
                 }
                 GuideInput::Second(_) => {
                     ui.label("Pick the guide endpoint");
+                }
+                GuideInput::PlaneFirst => {
+                    ui.label("Plane · pick atom 1 of 3");
+                }
+                GuideInput::PlaneSecond(_) => {
+                    ui.label("Plane · pick atom 2 of 3");
+                }
+                GuideInput::PlaneThird(..) => {
+                    ui.label("Plane · pick atom 3 of 3");
                 }
                 GuideInput::Closed => {}
             }
@@ -835,15 +869,20 @@ fn element_menu(ui: &mut egui::Ui, button: egui::Button<'_>, current: Element) -
     chosen
 }
 
-fn history_button(ui: &mut egui::Ui, redo: bool, enabled: bool) -> egui::Response {
+fn history_button(
+    ui: &mut egui::Ui,
+    redo: bool,
+    enabled: bool,
+    controls: &Controls,
+) -> egui::Response {
     let label = if redo {
-        "Redo · Ctrl+Shift+Z"
+        controls.hint(Action::Redo, "Redo")
     } else {
-        "Undo · Ctrl+Z"
+        controls.hint(Action::Undo, "Undo")
     };
     let icon = if redo { Icon::Redo } else { Icon::Undo };
     ui.add_enabled(enabled, icon.button(""))
-        .accessible_name(label)
+        .accessible_name(&label)
         .on_hover_text(label)
 }
 
@@ -906,7 +945,7 @@ mod tests {
                         if touch {
                             ui.spacing_mut().interact_size = vec2(44., 34.);
                         }
-                        pane.toolbar(ui, &mut Some(Box::new(|_| {})), touch);
+                        pane.toolbar(ui, touch, &Controls::default(), &Default::default());
                         let size = ui.min_rect().size();
                         assert!(size.x <= width + 1., "{width} {name} {size:?}");
                         let limit = if width >= 650. {

@@ -4,12 +4,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["editor", "view", "plugins", "orca", "gaussian", "structures", "lammps", "md", "h5md", "orbitals"]
+editor = ["molviz-ui/editor"]
+view = ["molviz-ui/view"]
+plugins = ["molviz-ui/plugins"]
+orca = ["molviz-ui/orca"]
+gaussian = ["molviz-ui/gaussian"]
+lammps = ["molviz-ui/lammps"]
+md = ["molviz-ui/md"]
+h5md = ["molviz-ui/h5md"]
+orbitals = ["molviz-ui/orbitals"]
+structures = ["molviz-ui/structures"]
+
 [lib]
 crate-type = ["cdylib"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 eframe.workspace = true
 js-sys = "0.3"
+molviz-app.workspace = true
 molviz-io.workspace = true
 molviz-ui.workspace = true
 molviz-vfs.workspace = true

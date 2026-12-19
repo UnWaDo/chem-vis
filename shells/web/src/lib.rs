@@ -21,18 +21,26 @@ pub async fn start(
     picker: HtmlInputElement,
     folder: HtmlInputElement,
     pick_cube: Function,
+    pick_extension: Function,
     reopen: Function,
     connect: Function,
     download: Function,
 ) -> Result<(), JsValue> {
-    let xyz_download = download.clone();
+    let save = download.clone();
     let startup = Startup {
-        save_xyz: Some(Box::new(move |text| {
-            if let Err(error) = xyz_download.call2(&JsValue::UNDEFINED, &text.into(), &"structure.xyz".into()) {
+        save_file: Some(Box::new(move |filename, text| {
+            if let Err(error) = save.call2(&JsValue::UNDEFINED, &text.into(), &filename.into()) {
                 report(error);
             }
         })),
         pick_file: Some(Box::new(move || picker.click())),
+        pick_extension: Some(Box::new(move |id, extension| {
+            if let Err(error) =
+                pick_extension.call2(&JsValue::UNDEFINED, &id.into(), &extension.into())
+            {
+                report(error);
+            }
+        })),
         pick_cube: Some(Box::new(move |generation| {
             if let Err(err) = pick_cube.call1(&JsValue::UNDEFINED, &JsValue::from(generation)) {
                 report(err);
@@ -86,6 +94,19 @@ pub async fn start(
             Box::new(move |cc| Ok(Box::new(MolvizApp::new(cc, startup)?))),
         )
         .await
+}
+
+#[wasm_bindgen]
+pub fn extension_file(id: String, bytes: Vec<u8>, error: Option<String>) {
+    let item = if let Some(message) = error {
+        Incoming::Extension {
+            id,
+            data: Err(message),
+        }
+    } else {
+        Incoming::extension(&id, Cursor::new(bytes))
+    };
+    INBOX.with(|inbox| inbox.push(item));
 }
 
 #[wasm_bindgen]

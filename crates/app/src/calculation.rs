@@ -75,7 +75,7 @@ pub struct Input {
 }
 
 impl Viewer {
-    /// The reference geometry of the displayed frame, independent of animation phase.
+    /// The reference geometry, or the pose explicitly held with Pause.
     pub fn calculation_input(&self) -> Result<Input, String> {
         let m = self.molecule.as_ref().ok_or("Open a molecule first")?;
         if m.cell.is_some() {
@@ -83,7 +83,7 @@ impl Viewer {
         }
         Ok(Input {
             elements: m.topology.elements.clone(),
-            positions: m.positions.clone(),
+            positions: self.snapshot_positions(),
         })
     }
 }
@@ -170,6 +170,13 @@ pub fn executable() -> Result<PathBuf, String> {
         let path = base.join("xtb").join("bin").join(EXE);
         if path.is_file() {
             return Ok(path);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(contents) = base.parent() {
+            let path = contents.join("Resources/xtb/bin/xtb");
+            if path.is_file() {
+                return Ok(path);
+            }
         }
     }
     if let Some(paths) = std::env::var_os("PATH") {

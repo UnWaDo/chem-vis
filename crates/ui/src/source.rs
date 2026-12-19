@@ -7,6 +7,7 @@ pub const PAGE_LINES: usize = 500;
 #[derive(Default)]
 pub struct SourceView {
     pub visible: bool,
+    pub focus_find: bool,
     pub page: Option<SourceLines>,
     pub selected: Option<SourceSpan>,
     scroll_to: Option<u64>,
@@ -88,9 +89,6 @@ impl SourceView {
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<(u64, u64)> {
         let mut requested = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.add(super::Icon::OpenViewer.button("Molecule")).on_hover_text("Return to molecule").clicked() {
-                self.visible = false;
-            }
             if let Some(page) = &self.page {
                 let count = page.text.lines().count() as u64;
                 if ui
@@ -125,7 +123,7 @@ impl SourceView {
                     .hint_text("Find text in file")
                     .desired_width(190.0),
             );
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            if std::mem::take(&mut self.focus_find) {
                 edit.request_focus();
             }
             if edit.changed() {

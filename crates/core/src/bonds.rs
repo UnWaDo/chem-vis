@@ -15,17 +15,36 @@ const MAX_CELLS_PER_ATOM: f64 = 4.0;
 /// bonds, and neither do those of unknown element: dummies and the extra points (virtual sites)
 /// of force fields sit close to atoms without being bonded to them.
 pub fn detect_bonds(elements: &[Element], positions: &[[f32; 3]]) -> Vec<[u32; 2]> {
+    detect_bonds_with(elements, positions, |_| 1.)
+}
+
+/// Scale the covalent radius of each element before adding the distance tolerance.
+/// A separate maximum is computed for the cell list so long bonds are not missed.
+pub fn detect_bonds_with(
+    elements: &[Element],
+    positions: &[[f32; 3]],
+    scale: impl Fn(Element) -> f32,
+) -> Vec<[u32; 2]> {
     assert_eq!(elements.len(), positions.len());
+    let radii: [f32; 119] = std::array::from_fn(|z| {
+        let e = Element(z as u8);
+        let factor = scale(e);
+        if factor.is_finite() && factor > 0. {
+            e.covalent_radius() * factor
+        } else {
+            0.
+        }
+    });
+    let radius = |i: usize| radii.get(elements[i].0 as usize).copied().unwrap_or(0.);
 
     let finite = || {
         (0..positions.len()).filter(|&i| {
-            elements[i] != Element::UNKNOWN && positions[i].iter().all(|c| c.is_finite())
+            elements[i] != Element::UNKNOWN
+                && radius(i) > 0.
+                && positions[i].iter().all(|c| c.is_finite())
         })
     };
-    let Some(max_radius) = finite()
-        .map(|i| elements[i].covalent_radius())
-        .max_by(f32::total_cmp)
-    else {
+    let Some(max_radius) = finite().map(radius).max_by(f32::total_cmp) else {
         return Vec::new();
     };
 
@@ -57,7 +76,7 @@ pub fn detect_bonds(elements: &[Element], positions: &[[f32; 3]]) -> Vec<[u32; 2
                     ];
                     for &(_, j) in &atoms[index.range(neighbour)] {
                         let j = j as usize;
-                        if j > i && bonded(elements, positions, i, j) {
+                        if j > i && bonded(positions, i, j, radius(i) + radius(j) + TOLERANCE) {
                             bonds.push([i as u32, j as u32]);
                         }
                     }
@@ -69,10 +88,9 @@ pub fn detect_bonds(elements: &[Element], positions: &[[f32; 3]]) -> Vec<[u32; 2
     bonds
 }
 
-fn bonded(elements: &[Element], positions: &[[f32; 3]], i: usize, j: usize) -> bool {
+fn bonded(positions: &[[f32; 3]], i: usize, j: usize, max: f32) -> bool {
     let (a, b) = (positions[i], positions[j]);
     let d2: f32 = (0..3).map(|axis| (a[axis] - b[axis]).powi(2)).sum();
-    let max = elements[i].covalent_radius() + elements[j].covalent_radius() + TOLERANCE;
     d2 >= MIN_DISTANCE * MIN_DISTANCE && d2 <= max * max
 }
 
@@ -149,12 +167,25 @@ mod tests {
         let mut bonds = Vec::new();
         for i in 0..positions.len() {
             for j in i + 1..positions.len() {
-                if bonded(elements, positions, i, j) {
+                let max = elements[i].covalent_radius() + elements[j].covalent_radius() + TOLERANCE;
+                if bonded(positions, i, j, max) {
                     bonds.push([i as u32, j as u32]);
                 }
             }
         }
         bonds
+    }
+
+    #[test]
+    fn covalent_scales_apply_only_to_the_chosen_element_and_expand_cell_search() {
+        let p = [[0., 0., 0.], [2.4, 0., 0.], [4.8, 0., 0.]];
+        let elements = [C, O, O];
+        assert!(detect_bonds(&elements, &p).is_empty());
+        assert_eq!(
+            detect_bonds_with(&elements, &p, |e| if e == C { 2. } else { 1. }),
+            [[0, 1]]
+        );
+        assert_eq!(detect_bonds_with(&elements, &p, |_| 2.), [[0, 1], [1, 2]]);
     }
 
     #[test]

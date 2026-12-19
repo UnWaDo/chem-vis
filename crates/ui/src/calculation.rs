@@ -1,6 +1,6 @@
 //! Desktop xTB jobs. Completed runs use the same document, viewport and tools as opened files.
 use super::*;
-use molviz_app::calculation::{self, Job, Method, Options, Output, ResultView};
+use molviz_app::calculation::{self, Job, Method, Options, Output};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -34,8 +34,7 @@ impl CalculationPanel {
     fn setup(
         &mut self,
         ui: &mut egui::Ui,
-        viewer: &Viewer,
-        editor: Option<&editor::EditorPane>,
+        input: impl FnOnce() -> Result<calculation::Input, String>,
     ) -> bool {
         ui.spacing_mut().interact_size.y = 28.;
         ui.spacing_mut().button_padding = vec2(7., 4.);
@@ -72,15 +71,12 @@ impl CalculationPanel {
             }
             ui.separator();
         }
-        let input = match editor {
-            Some(editor) => editor.model.calculation_input(),
-            None => match viewer.calculation_input() {
-                Ok(input) => input,
-                Err(e) => {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                    return show_result;
-                }
-            },
+        let input = match input() {
+            Ok(input) => input,
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+                return show_result;
+            }
         };
         ui.horizontal(|ui| {
             for m in [Method::Gfn2, Method::Gfn1] {
@@ -236,7 +232,7 @@ impl MolvizApp {
         };
         self.calculation.error = None;
         self.calculation.open = false;
-        if self.editor.is_none()
+        if !self.editing()
             && self
                 .viewer
                 .calculation()
@@ -245,6 +241,9 @@ impl MolvizApp {
             self.source.visible = false;
             self.side_panel = true;
         } else {
+            #[cfg(not(feature = "editor"))]
+            let source = &self.viewer;
+            #[cfg(feature = "editor")]
             let source = self
                 .editor
                 .as_ref()
@@ -280,9 +279,13 @@ impl MolvizApp {
             .vscroll(rect.height() < 580. || self.calculation.error.is_some())
             .show(&context, |ui| {
                 ui.set_width((rect.width() - 42.).clamp(240., 328.));
-                review = self
-                    .calculation
-                    .setup(ui, &self.viewer, self.editor.as_ref());
+                review = self.calculation.setup(ui, || {
+                    #[cfg(feature = "editor")]
+                    if let Some(editor) = &self.editor {
+                        return Ok(editor.model.calculation_input());
+                    }
+                    self.viewer.calculation_input()
+                });
             });
         self.calculation.open = open;
         if review {
@@ -290,97 +293,18 @@ impl MolvizApp {
         }
     }
 
-    pub(super) fn show_calculation_view(&mut self, view: ResultView) {
-        match self.viewer.set_calculation_view(view) {
-            Ok(()) => {
-                self.source.visible = false;
-                self.player.playing = false;
-                self.spectrum &= view == ResultView::Frequencies;
-                self.plot_window &= view == ResultView::Optimization;
-            }
-            Err(message) => self.viewer.error = Some(message),
-        }
-    }
-
-    pub(super) fn calculation_tabs(&mut self, ui: &mut egui::Ui, close: Icon, hint: &str) -> bool {
-        let tabs = [
-            (ResultView::Structure, Icon::Molecule, "Structure"),
-            (ResultView::Optimization, Icon::Optimize, "Steps"),
-            (ResultView::Orbitals, Icon::Orbitals, "Orbitals"),
-            (ResultView::Frequencies, Icon::Vibrations, "Frequencies"),
-        ];
-        let visible: Vec<_> = tabs
-            .into_iter()
-            .filter(|(view, _, _)| self.viewer.has_calculation_view(*view))
-            .collect();
-        let mut closed = false;
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 25.;
-            ui.spacing_mut().item_spacing = vec2(3., 3.);
-            ui.spacing_mut().button_padding = vec2(4., 3.);
-            let width = ui.available_width() - 33.;
-            let cols = if width >= visible.len() as f32 * 103. {
-                visible.len()
-            } else {
-                visible.len().min(2)
-            };
-            let size = (width / cols as f32 - 3.).max(40.);
-            for (row, group) in visible.chunks(cols).enumerate() {
-                ui.horizontal(|ui| {
-                    for &(view, icon, title) in group {
-                        let active = Some(view) == self.viewer.calculation_view();
-                        let label = if size >= 100. { title } else { "" };
-                        if ui
-                            .add_sized([size, 25.], icon.tab(label, active))
-                            .accessible_name(title)
-                            .on_hover_text(title)
-                            .clicked()
-                        {
-                            self.show_calculation_view(view);
-                        }
-                    }
-                    if row == 0 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            closed = close.action(ui, hint).clicked();
-                        });
-                    }
-                });
-            }
-        });
-        ui.separator();
-        closed
-    }
-
-    pub(super) fn calculation_details(&mut self, ui: &mut egui::Ui) -> Picked {
-        let Some(view) = self.viewer.calculation_view() else {
-            return Picked::Nothing;
-        };
-        egui::ScrollArea::vertical()
-            .id_salt(("xTB details", view as u8))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.spacing_mut().interact_size.y = 25.;
-                self.result_details(ui, view)
-            })
-            .inner
-    }
-
     fn calculation_files(&mut self, ui: &mut egui::Ui, output: &Arc<Output>) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().button_padding = vec2(5., 3.);
             ui.spacing_mut().item_spacing.x = 4.;
-            if output.optimized.is_some() {
+            #[cfg(feature = "editor")]
+            if self.viewer.module_enabled(Builtin::Editor) && output.optimized.is_some() {
                 let label = if self.navigation.has_source_editor() { "Use geometry" } else { "Edit optimized" };
                 if ui.add(Icon::Edit.button(label))
                     .on_hover_text("Apply the converged geometry to the original structure as one undoable edit")
                     .clicked() {
                     self.navigation.use_geometry();
                 }
-            }
-            if self.viewer.has_source() && ui.add(Icon::Source.tab("Log", self.source.visible))
-                    .on_hover_text("Search the full xTB output").clicked() {
-                self.toggle_source();
-                self.drawer = false;
             }
             if let Some(pick) = &mut self.calculation.output_folder
                 && ui.add(Icon::Save.button("Save files"))
@@ -403,152 +327,63 @@ impl MolvizApp {
         }
     }
 
-    fn result_details(&mut self, ui: &mut egui::Ui, view: ResultView) -> Picked {
+    pub(super) fn calculation_summary(&mut self, ui: &mut egui::Ui) {
         let Some(output) = self.viewer.calculation().cloned() else {
-            return Picked::Nothing;
+            return;
         };
         let opts = output.options;
         let spin = opts
             .unpaired
             .unwrap_or_else(|| output.input.lowest_spin(opts.charge));
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(opts.method.label());
-            ui.weak(format!(
-                "{} atoms  ·  q {:+}  ·  UHF {spin}",
-                output.input.atom_count(),
-                opts.charge
-            ));
-        });
-        let mut chosen = None;
-        egui::Grid::new("xTB metrics")
-            .spacing(vec2(8., 2.))
-            .show(ui, |ui| {
-                for (label, value) in [
-                    ("Energy", Some(format!("{:.9} Eh", output.energy))),
-                    ("HOMO–LUMO", output.gap.map(|v| format!("{v:.4} eV"))),
-                    (
-                        "Free energy",
-                        output.free_energy.map(|v| format!("{v:.9} Eh")),
-                    ),
-                ] {
-                    let Some(value) = value else { continue };
-                    ui.label(label);
-                    let entry = self
-                        .viewer
-                        .summary()
-                        .first()
-                        .and_then(|b| b.entries.iter().find(|e| e.label == label));
-                    if let Some(entry) = entry {
-                        if ui
-                            .link(egui::RichText::new(value).monospace())
-                            .on_hover_text("Show in xTB output")
-                            .clicked()
-                        {
-                            chosen = Some(entry.source);
-                        }
-                    } else {
-                        ui.monospace(value);
-                    }
-                    ui.end_row();
-                }
-            });
-        if let Some(span) = chosen {
-            self.reveal_source(span);
-            self.drawer = false;
-        }
-        for warning in self.viewer.companion_notes() {
-            ui.colored_label(ui.visuals().warn_fg_color, warning);
-        }
+        ui.label(format!("Charge {:+} · UHF {spin}", opts.charge));
         self.calculation_files(ui, &output);
-        ui.separator();
-        match view {
-            ResultView::Orbitals => return self.volume_panel(ui),
-            ResultView::Optimization => {
-                let mut target = None;
-                if let (Some(energies), Some(set)) =
-                    (self.viewer.energies(), self.viewer.frames_in_view())
-                {
-                    for (step, &frame) in set.frames.iter().enumerate() {
-                        let Some(e) = energies.get(frame) else {
-                            continue;
-                        };
-                        if ui
-                            .selectable_label(
-                                frame == self.viewer.frame(),
-                                format!("{:>3}     {e:.8} Eh", step + 1),
-                            )
-                            .clicked()
-                        {
-                            target = Some(frame);
-                        }
-                    }
+        if !self.viewer.charge_sets().is_empty() {
+            ui.collapsing("Atomic charges", |ui| {
+                let mut mapped = matches!(self.viewer.coloring(), Coloring::Charge(_));
+                if ui.checkbox(&mut mapped, "Color by charge").changed() {
+                    self.viewer.set_coloring(if mapped {
+                        Coloring::Charge(0)
+                    } else {
+                        Coloring::Element
+                    });
                 }
-                if let Some(i) = target {
-                    self.player.playing = false;
-                    self.viewer.set_frame(i);
-                    self.source.visible = false;
-                    return Picked::Frames;
+                let mut labels = self.viewer.labels == Labels::Charges;
+                if ui.checkbox(&mut labels, "Charge labels").changed() {
+                    self.viewer.labels = if labels {
+                        Labels::Charges
+                    } else {
+                        Labels::None
+                    };
                 }
-            }
-            ResultView::Frequencies => {
-                if ui
-                    .add(Icon::Vibrations.tab("IR spectrum", self.spectrum))
-                    .clicked()
-                {
-                    self.vibrational_kind = VibrationalSpectrum::Ir;
-                    self.spectrum = !self.spectrum;
-                }
-                let mut selected = self.viewer.mode();
-                ui.selectable_value(&mut selected, None, "No vibration");
-                if let Some(v) = self.viewer.vibrations() {
-                    for (i, m) in v.modes.iter().enumerate() {
-                        let suffix = m
-                            .ir_intensity
-                            .map_or(String::new(), |ir| format!("    {ir:.1} km/mol"));
-                        let label = format!("{}   {}{suffix}", i + 1, mode_label(m));
-                        ui.selectable_value(&mut selected, Some(i), label);
-                    }
-                }
-                if self.viewer.mode() != selected {
-                    self.viewer.set_mode(selected);
-                    self.source.visible = false;
-                    return Picked::Mode;
-                }
-            }
-            ResultView::Structure => {
-                if output.optimized.is_some() {
-                    ui.strong("Optimized geometry");
-                }
-                if !self.viewer.charge_sets().is_empty() {
-                    let mut mapped = matches!(self.viewer.coloring(), Coloring::Charge(_));
-                    if ui.checkbox(&mut mapped, "Color by charge").changed() {
-                        self.viewer.set_coloring(if mapped {
-                            Coloring::Charge(0)
-                        } else {
-                            Coloring::Element
-                        });
-                    }
-                    let mut show = self.viewer.labels == Labels::Charges;
-                    if ui.checkbox(&mut show, "Charge labels").changed() {
-                        self.viewer.labels = if show { Labels::Charges } else { Labels::None };
-                    }
-                    ui.separator();
-                    for (i, q) in output.charges.iter().enumerate() {
-                        let label = format!("{:<8} {q:+.5} e", self.viewer.atom_name(i));
-                        if ui
-                            .selectable_label(
-                                self.viewer.selection().contains(&i),
-                                egui::RichText::new(label).monospace(),
-                            )
-                            .clicked()
-                        {
-                            self.viewer.select_atom(i);
-                            self.source.visible = false;
-                        }
-                    }
-                }
-            }
+                egui::ScrollArea::vertical()
+                    .id_salt("atomic charges")
+                    .max_height(190.)
+                    .show_rows(
+                        ui,
+                        ui.spacing().interact_size.y,
+                        output.charges.len(),
+                        |ui, range| {
+                            for i in range {
+                                let text = format!(
+                                    "{:<8} {:+.5} e",
+                                    self.viewer.atom_name(i),
+                                    output.charges[i]
+                                );
+                                if ui
+                                    .selectable_label(
+                                        self.viewer.selection().contains(&i),
+                                        egui::RichText::new(text).monospace(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.viewer.select_atom(i);
+                                    self.source.visible = false;
+                                }
+                            }
+                        },
+                    );
+            });
         }
-        Picked::Nothing
+        ui.separator();
     }
 }

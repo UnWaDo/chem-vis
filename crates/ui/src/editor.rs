@@ -4,6 +4,7 @@ use molviz_app::{EditSides, Fragment, StructureEditor};
 mod adjustment;
 mod canvas;
 mod controls;
+mod library;
 mod overlay;
 use adjustment::{Adjustment, Value};
 use canvas::{Drag, ViewTransition};
@@ -23,6 +24,7 @@ enum Tool {
     Branch,
     AddAtom,
     Insert(Fragment),
+    Library,
     Geometry,
     Molecule,
 }
@@ -31,7 +33,7 @@ impl Tool {
     fn tab(self) -> Tab {
         match self {
             Self::Atom | Self::Group | Self::Branch => Tab::Select,
-            Self::AddAtom | Self::Insert(_) => Tab::Build,
+            Self::AddAtom | Self::Insert(_) | Self::Library => Tab::Build,
             Self::Geometry => Tab::Geometry,
             Self::Molecule => Tab::Molecule,
         }
@@ -77,6 +79,9 @@ enum GuideInput {
     Vector,
     First,
     Second(Vec3),
+    PlaneFirst,
+    PlaneSecond(Vec3),
+    PlaneThird(Vec3, Vec3),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -84,12 +89,16 @@ enum Exit {
     Stay,
     Discard,
     ViewXyz,
+    Export,
+    Preferences,
 }
 
 pub(super) struct EditorPane {
     pub model: StructureEditor,
     tool: Tool,
     build_tool: Tool,
+    library_dialog: Option<library::Dialog>,
+    placing: Option<library::Choice>,
     brush: Element,
     drag: Option<Drag>,
     adjustment: Option<Adjustment>,
@@ -115,19 +124,29 @@ pub(super) struct EditorPane {
     view: Option<ViewTransition>,
     confirm_close: bool,
     view_open: bool,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     calculation_active: bool,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     calculate: bool,
 }
 
 impl MolvizApp {
     pub(super) fn start_editor(&mut self, blank: bool) {
+        if !self.viewer.module_enabled(Builtin::Editor) {
+            return;
+        }
         if !blank && self.navigation.is_snapshot() {
             self.navigation.resume_editing();
             return;
         }
         self.player.playing = false;
+        #[cfg(feature = "view")]
         self.view_panel.new_document();
         let mut editor = EditorPane::new((!blank).then_some(&self.viewer));
         if blank {
@@ -142,7 +161,10 @@ impl MolvizApp {
     pub(super) fn editor_layout(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let editor = self.editor.as_mut().unwrap();
         editor.animate(ui);
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        #[cfg(all(
+            feature = "calculation",
+            not(any(target_arch = "wasm32", target_os = "android"))
+        ))]
         {
             editor.calculation_active = self.calculation.running();
         }
@@ -173,7 +195,7 @@ impl MolvizApp {
                     }
                 });
             } else {
-                exit = editor.toolbar(ui, &mut self.save_xyz, self.touch);
+                exit = editor.toolbar(ui, self.touch, &self.controls, self.viewer.modules());
                 if let Some(message) = editor.message {
                     ui.colored_label(ui.visuals().error_fg_color, message);
                 }
@@ -182,11 +204,25 @@ impl MolvizApp {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
         });
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        #[cfg(all(
+            feature = "calculation",
+            not(any(target_arch = "wasm32", target_os = "android"))
+        ))]
         if std::mem::take(&mut editor.calculate) {
             self.calculation.request();
         }
         match exit {
+            Exit::Preferences => {
+                self.open_preferences();
+                ui.ctx().request_repaint();
+                return;
+            }
+            Exit::Export => {
+                editor.finish();
+                self.open_export();
+                ui.ctx().request_repaint();
+                return;
+            }
             Exit::ViewXyz => {
                 editor.prepare_to_leave();
                 match editor.model.xyz_viewer() {
@@ -198,6 +234,7 @@ impl MolvizApp {
             }
             Exit::Discard => {
                 self.editor = None;
+                #[cfg(feature = "view")]
                 self.view_panel.new_document();
                 self.viewer.refresh_scene();
                 ui.ctx().request_repaint();
@@ -205,7 +242,11 @@ impl MolvizApp {
             }
             Exit::Stay => {}
         }
-        if editor.view_open || self.view_panel.turning() {
+        editor.library_modal(ui.ctx(), &mut self.viewer);
+        #[cfg(feature = "view")]
+        if self.viewer.module_enabled(Builtin::View)
+            && (editor.view_open || self.view_panel.turning())
+        {
             let before = editor.model.camera.clone();
             let style = editor.model.display().style();
             let appearance = editor.model.display().appearance().clone();
@@ -229,7 +270,13 @@ impl MolvizApp {
 }
 
 impl EditorPane {
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    pub(super) fn toggle_view(&mut self) {
+        self.view_open = !self.view_open;
+    }
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     pub(super) fn use_optimization(
         &mut self,
         result: &molviz_app::calculation::Output,
@@ -257,6 +304,8 @@ impl EditorPane {
                 Tool::Atom
             },
             build_tool: Tool::AddAtom,
+            library_dialog: None,
+            placing: None,
             brush: Element(6),
             axis: Axis::Free,
             guide: Vec3::ZERO,
@@ -282,9 +331,15 @@ impl EditorPane {
             view: None,
             confirm_close: false,
             view_open: false,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             calculation_active: false,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             calculate: false,
         }
     }
@@ -295,7 +350,7 @@ impl EditorPane {
         self.message = None;
         self.tool = tool;
         match tool {
-            Tool::AddAtom | Tool::Insert(_) => self.build_tool = tool,
+            Tool::AddAtom | Tool::Insert(_) | Tool::Library => self.build_tool = tool,
             Tool::Geometry | Tool::Branch => self.model.select(None),
             Tool::Atom => self.model.select(self.model.selected()),
             Tool::Molecule => {
@@ -358,6 +413,13 @@ impl EditorPane {
         } else {
             self.message = Some("Choose a nonzero direction.");
         }
+    }
+
+    fn plane_normal(a: Vec3, b: Vec3, c: Vec3) -> Option<Vec3> {
+        let u = (b - a).try_normalize()?;
+        let v = (c - a).try_normalize()?;
+        let n = u.cross(v);
+        (n.length_squared() > 1e-8).then(|| n.normalize())
     }
 
     fn effective_axis(&self, ui: &egui::Ui) -> Axis {

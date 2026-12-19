@@ -4,10 +4,12 @@ use super::*;
 
 struct Previous {
     viewer: Viewer,
+    #[cfg(feature = "editor")]
     editor: Option<editor::EditorPane>,
     source: source::SourceView,
     panel: PanelTab,
     side_panel: bool,
+    #[cfg(feature = "view")]
     view_open: bool,
     spectrum: bool,
     uv_spectrum: bool,
@@ -19,6 +21,19 @@ struct Previous {
     snapshot: bool,
 }
 
+impl Previous {
+    fn has_editor(&self) -> bool {
+        #[cfg(feature = "editor")]
+        {
+            self.editor.is_some()
+        }
+        #[cfg(not(feature = "editor"))]
+        {
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     path: Vec<Previous>,
@@ -27,12 +42,25 @@ pub(super) struct Navigation {
 
 enum Action {
     Back,
+    #[cfg(feature = "plugins")]
+    Transformed(Box<Viewer>),
+    #[cfg(feature = "editor")]
     ResumeEditing,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "editor",
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     UseGeometry,
 }
 
 impl Navigation {
+    #[cfg(feature = "plugins")]
+    pub fn transformed(&mut self, next: Viewer) {
+        self.action = Some(Action::Transformed(Box::new(next)));
+    }
+
+    #[cfg(feature = "editor")]
     pub fn is_snapshot(&self) -> bool {
         self.path.last().is_some_and(|p| p.snapshot)
     }
@@ -41,10 +69,14 @@ impl Navigation {
         !self.path.is_empty()
     }
 
+    pub fn has_editor(&self) -> bool {
+        self.path.iter().any(Previous::has_editor)
+    }
+
     /// Opening a file replaces generated results. Keep a route to any unsaved draft.
     pub fn external_document(&mut self) {
         self.action = None;
-        if let Some(i) = self.path.iter().rposition(|p| p.editor.is_some()) {
+        if let Some(i) = self.path.iter().rposition(Previous::has_editor) {
             self.path.truncate(i + 1);
             self.path[i].snapshot = false;
         } else {
@@ -56,7 +88,7 @@ impl Navigation {
         let Some(previous) = self.path.last() else {
             return;
         };
-        let target = if previous.editor.is_some() {
+        let target = if previous.has_editor() {
             "Back to editor".into()
         } else {
             format!(
@@ -74,6 +106,7 @@ impl Navigation {
         }
     }
 
+    #[cfg(feature = "editor")]
     pub fn resume_editing(&mut self) {
         self.action = Some(Action::ResumeEditing);
     }
@@ -83,7 +116,7 @@ impl MolvizApp {
     /// A drop or an asynchronous file picker can arrive while a draft is open.
     /// Load it with the real storage, but leave the editor's source intact.
     pub(super) fn open_incoming_document(&mut self, load: impl FnOnce(&mut Viewer)) {
-        if self.editor.is_none() {
+        if !self.editing() {
             load(&mut self.viewer);
             self.after_open();
             return;
@@ -101,21 +134,25 @@ impl MolvizApp {
         self.suspend_previous(previous, false);
     }
 
+    #[cfg(any(feature = "plugins", feature = "editor", feature = "calculation"))]
     pub(super) fn open_generated(&mut self, mut next: Viewer, snapshot: bool) {
         self.viewer.exchange_document(&mut next);
         self.suspend_previous(next, snapshot);
     }
 
     fn suspend_previous(&mut self, viewer: Viewer, snapshot: bool) {
+        #[cfg(feature = "editor")]
         if let Some(editor) = &mut self.editor {
             editor.prepare_to_leave();
         }
         self.navigation.path.push(Previous {
             viewer,
+            #[cfg(feature = "editor")]
             editor: self.editor.take(),
             source: std::mem::take(&mut self.source),
             panel: self.panel_tab,
             side_panel: self.side_panel,
+            #[cfg(feature = "view")]
             view_open: std::mem::take(&mut self.view_panel.open),
             spectrum: self.spectrum,
             uv_spectrum: self.uv_spectrum,
@@ -133,12 +170,19 @@ impl MolvizApp {
             return;
         };
         self.viewer.exchange_document(&mut prior.viewer);
-        self.editor = prior.editor;
+        #[cfg(feature = "editor")]
+        {
+            self.editor = prior.editor;
+        }
+        #[cfg(feature = "editor")]
         if let Some(editor) = &mut self.editor {
             editor.model.refresh_scene();
         }
-        self.view_panel.new_document();
-        self.view_panel.open = prior.view_open;
+        #[cfg(feature = "view")]
+        {
+            self.view_panel.new_document();
+            self.view_panel.open = prior.view_open && self.viewer.module_enabled(Builtin::View);
+        }
         self.document_generation = self.document_generation.wrapping_add(1);
         self.source = prior.source;
         self.panel_tab = prior.panel;
@@ -161,6 +205,9 @@ impl MolvizApp {
         };
         match action {
             Action::Back => self.go_back(),
+            #[cfg(feature = "plugins")]
+            Action::Transformed(next) => self.open_generated(*next, false),
+            #[cfg(feature = "editor")]
             Action::ResumeEditing => {
                 let view = self.viewer.capture_view(true);
                 self.go_back();
@@ -170,7 +217,11 @@ impl MolvizApp {
                         .configure_view(|display| display.apply_view(&view));
                 }
             }
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            #[cfg(all(
+                feature = "editor",
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             Action::UseGeometry => {
                 if let Err(message) = self.use_calculated_geometry() {
                     self.viewer.error = Some(message);
@@ -181,7 +232,11 @@ impl MolvizApp {
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(all(
+    feature = "editor",
+    feature = "calculation",
+    not(any(target_arch = "wasm32", target_os = "android"))
+))]
 impl Navigation {
     pub fn use_geometry(&mut self) {
         self.action = Some(Action::UseGeometry);
@@ -204,7 +259,11 @@ impl Navigation {
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(all(
+    feature = "editor",
+    feature = "calculation",
+    not(any(target_arch = "wasm32", target_os = "android"))
+))]
 impl MolvizApp {
     fn use_calculated_geometry(&mut self) -> Result<(), String> {
         let output = self.viewer.calculation().ok_or("No calculation to apply")?;

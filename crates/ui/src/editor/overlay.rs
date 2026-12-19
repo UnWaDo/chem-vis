@@ -70,6 +70,34 @@ impl EditorPane {
                 direction_arrow(&painter, p, q, accent);
             }
         }
+        if let GuideInput::PlaneSecond(a) | GuideInput::PlaneThird(a, _) = self.guide_input
+            && let Some(p) = screen(a)
+        {
+            painter.circle_filled(p, 5., accent);
+            let candidate = hovered.map(|i| self.model.position(i));
+            let cursor = candidate.and_then(screen).or(self.hover);
+            if let GuideInput::PlaneThird(_, b) = self.guide_input
+                && let Some(q) = screen(b)
+            {
+                painter.circle_filled(q, 5., accent);
+                painter.line_segment([p, q], (2., accent));
+                if let Some(r) = cursor {
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![p, q, r],
+                        accent.gamma_multiply(0.13),
+                        (1.5, accent),
+                    ));
+                    if let Some(c) = candidate
+                        && let Some(normal) = Self::plane_normal(a, b, c)
+                        && let Some(center) = screen((a + b + c) / 3.)
+                    {
+                        axis_line(&painter, rect, center, camera.rotation * normal, accent);
+                    }
+                }
+            } else if let Some(q) = cursor {
+                painter.line_segment([p, q], (1.5, accent));
+            }
+        }
         if guiding {
             return;
         }
@@ -102,10 +130,16 @@ impl EditorPane {
             }
             return;
         }
-        if let Tool::Insert(f) = self.tool {
-            if let Some(point) = point
-                && let Some(outline) = self.model.fragment_preview(f, point, hovered)
-            {
+        if matches!(self.tool, Tool::Insert(_) | Tool::Library) {
+            let outline = point.and_then(|point| match self.tool {
+                Tool::Insert(f) => self.model.fragment_preview(f, point, hovered),
+                Tool::Library => self.placing.as_ref().and_then(|entry| {
+                    self.model
+                        .saved_fragment_preview(&entry.fragment, point, hovered, entry.anchor)
+                }),
+                _ => None,
+            });
+            if let Some(outline) = outline {
                 for [a, b] in outline.bonds() {
                     if let (Some(a), Some(b)) = (screen(a), screen(b)) {
                         painter.line_segment([a, b], (2.5, accent.gamma_multiply(0.7)));

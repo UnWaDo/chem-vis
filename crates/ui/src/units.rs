@@ -1,76 +1,11 @@
 //! Units the user can choose for energies and spectra.
 
-use molviz_core::KCAL_PER_HARTREE;
+pub use molviz_app::xyz_energy::EnergyUnit;
 
 /// Electron volts times nanometres.
 pub const EV_NM: f64 = 1_239.841_98;
 /// Wavenumbers in cm-1 per electron volt.
 pub const CM_PER_EV: f64 = 8_065.544;
-
-/// For differences of energy, as in plots of optimizations and scans.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum EnergyUnit {
-    Hartree,
-    #[default]
-    KcalMol,
-    KjMol,
-    Ev,
-    Wavenumber,
-}
-
-impl EnergyUnit {
-    pub const ALL: [Self; 5] = [
-        Self::Hartree,
-        Self::KcalMol,
-        Self::KjMol,
-        Self::Ev,
-        Self::Wavenumber,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hartree => "Eh",
-            Self::KcalMol => "kcal/mol",
-            Self::KjMol => "kJ/mol",
-            Self::Ev => "eV",
-            Self::Wavenumber => "cm-1",
-        }
-    }
-
-    pub fn from_label(label: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|unit| unit.label() == label)
-    }
-
-    pub fn per_hartree(self) -> f64 {
-        match self {
-            Self::Hartree => 1.0,
-            Self::KcalMol => KCAL_PER_HARTREE,
-            Self::KjMol => 2_625.499_64,
-            Self::Ev => 27.211_386_2,
-            Self::Wavenumber => 219_474.631,
-        }
-    }
-
-    /// Decimals that show a difference of energy to about 0.01 kcal/mol.
-    pub fn decimals(self) -> usize {
-        match self {
-            Self::Hartree => 6,
-            Self::KcalMol | Self::KjMol => 2,
-            Self::Ev => 4,
-            Self::Wavenumber => 1,
-        }
-    }
-
-    /// "1.23 kcal/mol" for a difference given in hartree.
-    pub fn format(self, hartree: f64) -> String {
-        let decimals = self.decimals();
-        format!(
-            "{:.decimals$} {}",
-            hartree * self.per_hartree(),
-            self.label()
-        )
-    }
-}
 
 /// The axis of a UV-Vis spectrum.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -19,16 +19,25 @@ impl Remote {
         }
         let rest = rest.split(['?', '#']).next()?;
         let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-        let at = parts.iter().position(|&p| p == "s")?;
-        let token = *parts.get(at + 1)?;
-        if token.is_empty() || !token.chars().all(|c| c.is_ascii_alphanumeric()) {
+        if host.is_empty() || host.contains('@') {
             return None;
         }
-        let mut prefix: Vec<&str> = parts[..at].to_vec();
-        if prefix.last() == Some(&"index.php") {
-            prefix.pop();
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.contains(&"remote.php") {
+            return None;
         }
+        let (prefix, token) = match parts.as_slice() {
+            [prefix @ .., "s", token] | [prefix @ .., "s", token, "download"] => (prefix, *token),
+            _ => return None,
+        };
+        if token.is_empty()
+            || !token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        {
+            return None;
+        }
+        let prefix = prefix.strip_suffix(&["index.php"]).unwrap_or(prefix);
         let prefix: String = prefix.iter().map(|p| format!("/{p}")).collect();
         Some(Self {
             url: format!("{scheme}://{host}{prefix}/public.php/webdav/"),

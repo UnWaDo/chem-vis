@@ -6,9 +6,11 @@ fn main() -> eframe::Result {
     let inbox = Inbox::default();
     let (file, folder) = (inbox.clone(), inbox.clone());
     let cubes = inbox.clone();
+    let modules = inbox.clone();
     let exports = inbox.clone();
     let mut startup = Startup {
         path: std::env::args_os().nth(1).map(Into::into),
+        #[cfg(feature = "calculation")]
         output_folder: Some(Box::new(|| rfd::FileDialog::new().pick_folder())),
         import_view: Some(Box::new(|| {
             let Some(path) = rfd::FileDialog::new()
@@ -34,10 +36,11 @@ fn main() -> eframe::Result {
             }
             Ok(())
         })),
-        save_xyz: Some(Box::new(move |text| {
+        save_file: Some(Box::new(move |filename, text| {
+            let extension = filename.rsplit('.').next().unwrap_or("txt");
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("XYZ", &["xyz"])
-                .set_file_name("structure.xyz")
+                .add_filter(extension.to_ascii_uppercase(), &[extension])
+                .set_file_name(filename)
                 .save_file()
                 && let Err(error) = std::fs::write(&path, text)
             {
@@ -47,6 +50,26 @@ fn main() -> eframe::Result {
         pick_file: Some(Box::new(move || {
             if let Some(path) = rfd::FileDialog::new().pick_file() {
                 file.push(Incoming::Open(path));
+            }
+        })),
+        pick_extension: Some(Box::new(move |id, ext| {
+            let name = if id.is_empty() {
+                "WebAssembly module"
+            } else {
+                "Input file"
+            };
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter(name, &[ext])
+                .add_filter("All files", &["*"])
+                .pick_file()
+            {
+                modules.push(match std::fs::File::open(&path) {
+                    Ok(file) => Incoming::extension(id, file),
+                    Err(e) => Incoming::Extension {
+                        id: id.into(),
+                        data: Err(e.to_string()),
+                    },
+                });
             }
         })),
         pick_cube: Some(Box::new(move |generation| {

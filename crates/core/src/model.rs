@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::{Element, TypeInfo};
+use crate::{BondOrder, Element, TypeInfo};
 
 pub type SourceError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -12,6 +12,12 @@ pub struct Topology {
     /// Original numeric atom IDs in topology order, when provided by the format.
     pub atom_ids: Vec<i64>,
     pub bonds: Vec<[u32; 2]>,
+    /// An explicit connection table, including an intentionally empty one.
+    /// Present orders correspond one-to-one with `bonds`.
+    pub bond_orders: Option<Vec<BondOrder>>,
+    /// Atom-wise formal charges (MDL) and original atom types (Tripos).
+    pub formal_charges: Vec<i32>,
+    pub sybyl_types: Vec<String>,
     /// As the file names them, such as "CA" in a PDB file.
     pub names: Vec<String>,
     /// Numeric atom types of force-field codes such as LAMMPS; see [`crate::TypeMap`].
@@ -83,11 +89,26 @@ pub struct Series {
     pub y: Vec<f64>,
 }
 
-/// A lazily read sequence of frames sharing one topology.
+/// A lazily read trajectory or a collection of separate molecular records.
 pub trait TrajectorySource: Send {
+    /// Atom count of the first frame. Individual records can differ.
     fn num_atoms(&self) -> usize;
     fn num_frames(&self) -> usize;
     fn read_frame(&mut self, index: usize) -> Result<Frame, SourceError>;
+
+    /// Return the record-specific topology when it is stored with each frame.
+    fn read_record(&mut self, index: usize) -> Result<(Frame, Option<Topology>), SourceError> {
+        self.read_frame(index).map(|frame| (frame, None))
+    }
+
+    /// One-based line number and title, available without decoding coordinates.
+    fn record_info(&self, _index: usize) -> Option<(u64, &str)> {
+        None
+    }
+
+    fn record_format(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// A range of lines in the original input file, one-based and inclusive.
@@ -267,6 +288,7 @@ pub struct Mode {
     /// Raman scattering activity in Å⁴/amu, where the file gives it (not an intensity).
     pub raman_activity: Option<f64>,
     /// Cartesian displacement of each atom, in the file's normalisation.
+    /// Empty when the output only lists frequencies (e.g. ORCA thermochemistry).
     pub displacements: Vec<[f32; 3]>,
 }
 

@@ -1,10 +1,16 @@
 //! A file together with the files next to it that complete it: the topology a DCD lacks, the
 //! types and bonds a LAMMPS dump lacks, and the quantities a simulation logged.
 
-use molviz_core::{CalcResult, Element, Topology};
+use molviz_core::CalcResult;
+#[cfg(feature = "lammps")]
+use molviz_core::{Element, Topology};
 use molviz_vfs::{Entry, Vfs, parent};
 
-use crate::{Format, ParseError, detect_file_format, lammps, open_as, pdb, read_series};
+#[cfg(feature = "lammps")]
+use crate::lammps;
+#[cfg(feature = "md")]
+use crate::pdb;
+use crate::{Format, ParseError, detect_file_format, open_as, read_series};
 
 /// How many candidate files are tried before giving up; each may be large.
 const MAX_CANDIDATES: usize = 8;
@@ -12,8 +18,20 @@ const MAX_CANDIDATES: usize = 8;
 /// Opens `path` of `vfs`, and completes it from the files in the same folder. Without fitting
 /// neighbours it is what [`crate::open`] gives.
 pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, ParseError> {
+    open_with_neighbors_if(vfs, path, |_| true)
+}
+
+/// Companions always belong to the same module as the main document.
+pub fn open_with_neighbors_if(
+    vfs: &dyn Vfs,
+    path: &str,
+    enabled: impl Fn(Format) -> bool,
+) -> Result<CalcResult, ParseError> {
     let mut file = vfs.open(path)?;
     let format = detect_file_format(file.as_mut())?.ok_or(ParseError::UnknownFormat)?;
+    if !enabled(format) {
+        return Err(ParseError::Disabled(format));
+    }
     let mut result = open_as(format, file)?;
     // A folder that cannot be listed, as for a file shared by another app, has no neighbours.
     let neighbours: Vec<Entry> = vfs
@@ -22,9 +40,15 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
         .into_iter()
         .filter(|entry| entry.path != path)
         .collect();
+    #[cfg(feature = "orca")]
+    if format == Format::Orca {
+        crate::orca_hess::attach(vfs, path, &neighbours, &mut result);
+    }
     let notes = &mut result.companion_notes;
+    #[cfg(any(feature = "md", feature = "lammps"))]
     let topology = &mut result.topology;
     match format {
+        #[cfg(feature = "md")]
         Format::Dcd | Format::Xtc => {
             let atoms = topology.elements.len();
             if let Some(pdb) = companion(path, &neighbours, "Topology", notes, |e| {
@@ -36,6 +60,7 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
                 *topology = pdb;
             }
         }
+        #[cfg(feature = "lammps")]
         Format::LammpsDump => {
             if topology.atom_ids.is_empty() {
                 notes.push("Topology from data file unavailable: dump has no atom IDs.".into());
@@ -64,17 +89,23 @@ pub fn open_with_neighbors(vfs: &dyn Vfs, path: &str) -> Result<CalcResult, Pars
         Format::LammpsDump | Format::LammpsData => Some(Format::LammpsLog),
         _ => None,
     };
-    if let Some(wanted) = wanted {
-        if let Some(series) = companion(path, &neighbours, "Time series", notes,
-            |e| eligible(e, wanted), |p| {
+    if let Some(wanted) = wanted
+        && let Some(series) = companion(
+            path,
+            &neighbours,
+            "Time series",
+            notes,
+            |e| eligible(e, wanted),
+            |p| {
                 let mut file = vfs.open(p).ok()?;
                 if detect_file_format(file.as_mut()).ok()?? != wanted {
                     return None;
                 }
                 read_series(file).ok().filter(|s| !s.is_empty())
-            }) {
-            result.series = series;
-        }
+            },
+        )
+    {
+        result.series = series;
     }
     Ok(result)
 }
@@ -117,6 +148,13 @@ fn eligible(path: &str, format: Format) -> bool {
 
 /// Candidates a remote project must fetch before the synchronous companion reader runs.
 pub fn companion_candidates<'a>(path: &str, format: Format, neighbours: &'a [Entry]) -> Vec<(&'a Entry, Format)> {
+    #[cfg(feature = "orca")]
+    if format == Format::Orca {
+        return crate::orca_hess::candidates(path, neighbours)
+            .into_iter()
+            .map(|e| (e, Format::OrcaHessian))
+            .collect();
+    }
     let roles: &[Format] = match format {
         Format::Dcd | Format::Xtc => &[Format::Pdb, Format::OpenMmCsv],
         Format::LammpsDump => &[Format::LammpsData, Format::LammpsLog],
@@ -196,6 +234,7 @@ fn companion<T>(
 }
 
 /// A dump has types, maybe elements and charges; the data file adds bonds and the types' masses.
+#[cfg(feature = "lammps")]
 fn complete_dump(dump: &mut Topology, data: Topology) {
     let types = if dump.types.is_empty() {
         data.types
@@ -222,7 +261,7 @@ fn complete_dump(dump: &mut Topology, data: Topology) {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "md", feature = "lammps"))]
 mod tests {
     use std::fs;
 

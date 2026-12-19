@@ -1,19 +1,30 @@
 //! Application state. Ties the parsers to the renderer and does not know which UI calls it.
 
+#[cfg(feature = "plugins")]
+pub mod extensions;
+pub mod modules;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod remote;
 pub mod settings;
-pub mod view;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+use modules::Builtin;
+#[cfg(all(
+    feature = "calculation",
+    not(any(target_arch = "wasm32", target_os = "android"))
+))]
 pub mod calculation;
+pub mod export;
+pub mod view;
+pub mod xyz_energy;
 pub use view::{Appearance, ViewPreset};
 mod color_scale;
 pub use color_scale::{AutoFit, ColorScale, MapStyle, SurfaceValues};
-mod surface;
+#[cfg(feature = "editor")]
 mod editor;
-pub use editor::{EditSides, Fragment, StructureEditor};
+mod surface;
+#[cfg(feature = "editor")]
+pub use editor::{EditSides, Fragment, SavedFragment, StructureEditor, molecule_library};
 mod volume;
-pub use volume::{VolumeOptions, SurfaceStyle};
+pub use volume::{SurfaceStyle, VolumeOptions};
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -22,8 +33,8 @@ use std::path::{Path, PathBuf};
 use glam::Vec3;
 use molviz_core::{
     CalcResult, Cell, ChargeSet, Element, Excitations, FrameClock, FrameSet, FrameSetKind, Section,
-    Series, SeriesAxis, SourceLines, SummaryBlock, TextSource, Topology, TrajectorySource, TypeInfo, TypeMap, Vibrations, bond_orders,
-    detect_bonds,
+    Series, SeriesAxis, SourceLines, SummaryBlock, TextSource, Topology, TrajectorySource,
+    TypeInfo, TypeMap, Vibrations, bond_orders,
 };
 use molviz_io::project::{self, Dataset};
 use molviz_render::{OrbitCamera, RenderOptions, SceneData, SceneRenderer, VibrationData};
@@ -186,6 +197,7 @@ struct Molecule {
     topology: Topology,
     trajectory: Box<dyn TrajectorySource>,
     energies: Option<Vec<f64>>,
+    xyz_energy_rule: Option<xyz_energy::XyzEnergyRule>,
     sections: Vec<Section>,
     /// The section being looked at.
     section: Option<usize>,
@@ -195,6 +207,11 @@ struct Molecule {
     cell: Option<Cell>,
     /// The mode being shown, scaled so that the atom that moves most moves by one angstrom.
     mode: Option<(usize, Vec<[f32; 3]>)>,
+    /// Time shift in cycles and the held phase in cycles, local to this document.
+    phase_offset: f64,
+    paused_phase: Option<f64>,
+    /// A reported frequency that can be highlighted but has no displacement vectors.
+    frequency_only: Option<usize>,
     clock: FrameClock,
     series: Vec<Series>,
     type_table: BTreeMap<u32, TypeInfo>,
@@ -206,7 +223,10 @@ struct Molecule {
     source: Option<Box<dyn TextSource>>,
     /// Whether the bonds are the file's own, which a change of types leaves alone.
     bonds_from_file: bool,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     calculation: Option<calculation::Document>,
 }
 
@@ -216,6 +236,7 @@ pub struct Project {
     /// The path or URI the project was opened from, which its settings are kept under.
     pub key: String,
     pub datasets: Vec<Dataset>,
+    files: Vec<(molviz_vfs::Entry, molviz_io::Format)>,
     vfs: Box<dyn Vfs>,
     settings: ProjectSettings,
     /// The folder on the local file system, into which settings can be saved.
@@ -337,6 +358,7 @@ impl Viewer {
         std::mem::swap(self, other);
         std::mem::swap(&mut self.storage, &mut other.storage);
         std::mem::swap(&mut self.settings, &mut other.settings);
+        self.refresh_modules();
         self.refresh_scene();
     }
 
@@ -358,7 +380,9 @@ impl Viewer {
         let storage = Storage::new(dir);
         self.settings = storage.settings();
         self.storage = Some(storage);
-        self.restore_default_view();
+        if self.module_enabled(Builtin::View) {
+            self.restore_default_view();
+        }
     }
 
     fn save_settings(&mut self) {
@@ -476,17 +500,22 @@ impl Viewer {
         if let Some(style) = settings.style.as_deref().and_then(AtomStyle::from_label) {
             self.set_style(style);
         }
-        let datasets = project::group(&files);
+        let datasets = self.modules().group(&files);
         let mut settings = settings;
         let open = settings
             .last_dataset
             .take()
-            .filter(|last| files.iter().any(|(entry, _)| &entry.path == last))
+            .filter(|last| {
+                files.iter().any(|(entry, format)| {
+                    &entry.path == last && self.modules().reader_enabled(*format)
+                })
+            })
             .or_else(|| (datasets.len() == 1).then(|| datasets[0].main.clone()));
         self.project = Some(Project {
             name: name.to_owned(),
             key: key.to_owned(),
             datasets,
+            files,
             vfs,
             settings,
             folder,
@@ -517,6 +546,12 @@ impl Viewer {
         let Some(project) = &self.project else {
             return;
         };
+        if let Some((_, format)) = project.files.iter().find(|(e, _)| e.path == path)
+            && !self.modules().reader_enabled(*format)
+        {
+            self.error = Some(molviz_io::ParseError::Disabled(*format).to_string());
+            return;
+        }
         #[cfg(target_arch = "wasm32")]
         match project.vfs.ready_to_open(path) {
             Ok(true) => {}
@@ -526,7 +561,9 @@ impl Viewer {
                 return;
             }
         }
-        let result = molviz_io::open_with_neighbors(project.vfs.as_ref(), path);
+        let result = molviz_io::open_with_neighbors_if(project.vfs.as_ref(), path, |f| {
+            self.modules().reader_enabled(f)
+        });
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
         let overrides = project.settings.type_map();
         self.show(&name, result);
@@ -612,7 +649,8 @@ impl Viewer {
             .into_owned();
         let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
         let folder = LocalDir::new(folder.unwrap_or(Path::new(".")));
-        let result = molviz_io::open_with_neighbors(&folder, &name);
+        let result =
+            molviz_io::open_with_neighbors_if(&folder, &name, |f| self.modules().reader_enabled(f));
         self.show(&name, result);
     }
 
@@ -627,40 +665,55 @@ impl Viewer {
 
     /// Replaces the molecule on success; on failure the current one stays.
     pub fn open(&mut self, name: &str, file: Box<dyn ReadSeek>) {
-        self.show(name, molviz_io::open(file));
+        let result = molviz_io::open_if(file, |f| self.modules().reader_enabled(f));
+        self.show(name, result);
     }
 
     fn show(&mut self, name: &str, result: Result<CalcResult, molviz_io::ParseError>) {
         let result = result.map_err(|e| e.to_string()).and_then(|mut result| {
-            // An optimization is shown at its result, a trajectory from its start.
+            // A frequency table can be the first visible section even when
+            // earlier single geometries were omitted from the section list.
             let frame = match result.sections.first() {
                 Some(Section::Frames(set)) if set.kind != FrameSetKind::Trajectory => {
                     set.frames.last().copied().unwrap_or(0)
                 }
+                Some(Section::Vibrations(v)) => v.frame.unwrap_or(0),
                 _ => 0,
             };
             let read = result
                 .trajectory
                 .read_frame(frame)
                 .map_err(|e| e.to_string())?;
+            let positions = match result.sections.first() {
+                Some(Section::Vibrations(v)) => v.positions.clone(),
+                _ => read.positions,
+            };
             let type_map = TypeMap::guess(&result.type_table);
-            let charges = charge_sets(result.charges, &result.topology.charges);
+            let charges = topology_charges(result.charges, &result.topology);
             Ok(Molecule {
                 volume: result.volume.map(|v| volume::Fields::new(name, v)),
                 name: name.to_owned(),
-                bonds_from_file: !result.topology.bonds.is_empty(),
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                bonds_from_file: result.topology.bond_orders.is_some()
+                    || !result.topology.bonds.is_empty(),
+                #[cfg(all(
+                    feature = "calculation",
+                    not(any(target_arch = "wasm32", target_os = "android"))
+                ))]
                 calculation: None,
                 topology: result.topology,
                 trajectory: result.trajectory,
                 energies: result.energies,
+                xyz_energy_rule: None,
                 section: (!result.sections.is_empty()).then_some(0),
                 sections: result.sections,
                 frame,
-                positions: read.positions,
+                positions,
                 comment: read.comment,
                 cell: read.cell,
                 mode: None,
+                phase_offset: 0.,
+                paused_phase: None,
+                frequency_only: None,
                 clock: result.clock,
                 series: result.series,
                 type_table: result.type_table,
@@ -683,6 +736,9 @@ impl Viewer {
                     self.volume_display.options.style = style;
                 }
                 self.molecule = Some(molecule);
+                if self.appearance.custom_limits() {
+                    self.rebond();
+                }
                 self.error = None;
                 self.stale = Stale::Scene;
                 self.fit_pending = true;
@@ -700,14 +756,43 @@ impl Viewer {
     }
 
     fn fields(&self) -> Option<&volume::Fields> {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        if self.calculation_view().is_some_and(|view| view != calculation::ResultView::Orbitals) {
+        #[cfg(all(
+            feature = "calculation",
+            not(any(target_arch = "wasm32", target_os = "android"))
+        ))]
+        if self
+            .calculation_view()
+            .is_some_and(|view| view != calculation::ResultView::Orbitals)
+        {
             return None;
         }
         self.molecule.as_ref()?.volume.as_ref()
     }
     pub fn volume_fields(&self) -> &[String] {
         self.fields().map_or(&[], |v| v.labels.as_slice())
+    }
+
+    /// Orbitals in a calculation are read on demand, when Volume is opened.
+    pub fn has_volume(&self) -> bool {
+        #[cfg(all(
+            feature = "calculation",
+            not(any(target_arch = "wasm32", target_os = "android"))
+        ))]
+        if self.has_calculation_view(calculation::ResultView::Orbitals) {
+            return true;
+        }
+        !self.volume_fields().is_empty()
+    }
+
+    pub fn activate_volume(&mut self) -> Result<(), String> {
+        #[cfg(all(
+            feature = "calculation",
+            not(any(target_arch = "wasm32", target_os = "android"))
+        ))]
+        if self.calculation().is_some() {
+            return self.set_calculation_view(calculation::ResultView::Orbitals);
+        }
+        Ok(())
     }
     pub fn is_cube_field(&self, index: usize) -> bool {
         self.fields().is_some_and(|v| v.is_cube(index))
@@ -756,6 +841,9 @@ impl Viewer {
         self.volume_display.remove(i);
     }
     pub fn add_cube(&mut self, name: &str, mut file: Box<dyn ReadSeek>) -> Result<(), String> {
+        if !self.module_enabled(Builtin::Orbitals) {
+            return Err("Enable Orbitals in Settings > Modules".into());
+        }
         let fields = self
             .molecule
             .as_mut()
@@ -861,6 +949,14 @@ impl Viewer {
             .map_or(&[], |m| m.topology.elements.as_slice())
     }
 
+    pub fn record_info(&self, index: usize) -> Option<(u64, &str)> {
+        self.molecule.as_ref()?.trajectory.record_info(index)
+    }
+
+    pub fn record_format(&self) -> Option<&'static str> {
+        self.molecule.as_ref()?.trajectory.record_format()
+    }
+
     pub fn num_frames(&self) -> usize {
         self.molecule
             .as_ref()
@@ -875,12 +971,18 @@ impl Viewer {
     /// Shows a frame; this ends the animation of a mode, and leaves a section of modes for one
     /// with the frame.
     pub fn set_frame(&mut self, index: usize) {
-        let showing_mode = self.mode().is_some();
-        let Some(molecule) = &mut self.molecule else {
+        let Some(molecule) = &self.molecule else {
             return;
         };
-        if index == molecule.frame && !showing_mode {
-            return;
+        if index == molecule.frame {
+            if self.selected_frequency().is_none() {
+                return;
+            }
+            if self.frames_in_view().is_none() {
+                // Standalone Hessians have no frame section to switch to.
+                self.set_mode(None);
+                return;
+            }
         }
         if self.load_frame(index)
             && let Some(molecule) = &mut self.molecule
@@ -895,12 +997,43 @@ impl Viewer {
         let Some(molecule) = &mut self.molecule else {
             return false;
         };
-        match molecule.trajectory.read_frame(index) {
-            Ok(frame) if frame.positions.len() == molecule.positions.len() => {
+        match molecule.trajectory.read_record(index) {
+            Ok((frame, topology))
+                if frame.positions.len()
+                    == topology
+                        .as_ref()
+                        .unwrap_or(&molecule.topology)
+                        .elements
+                        .len() =>
+            {
+                if let Some(mut t) = topology
+                    && (t.bond_orders.is_some() || t.elements != molecule.topology.elements)
+                {
+                    if t.bond_orders.is_none() {
+                        t.bonds = self.appearance.find_bonds(&t.elements, &frame.positions);
+                    }
+                    self.selection.clear();
+                    self.measurements.clear();
+                    molecule.charges = topology_charges(Vec::new(), &t);
+                    if let Coloring::Charge(i) = self.coloring
+                        && i >= molecule.charges.len()
+                    {
+                        self.coloring = Coloring::Element;
+                    }
+                    if molecule.charges.is_empty() && self.labels == Labels::Charges {
+                        self.labels = Labels::None;
+                    }
+                    self.fit_pending |= t.elements != molecule.topology.elements;
+                    molecule.bonds_from_file = t.bond_orders.is_some();
+                    molecule.topology = t;
+                    self.stale = Stale::Scene;
+                }
                 molecule.frame = index;
                 molecule.positions = frame.positions;
                 molecule.comment = frame.comment;
                 molecule.cell = frame.cell;
+                molecule.frequency_only = None;
+                molecule.paused_phase = None;
                 if molecule.mode.take().is_some() {
                     self.vibration_stale = true;
                 }
@@ -932,17 +1065,42 @@ impl Viewer {
     /// Looks at a section: the frames of one stay where they are if the frame shown is one of
     /// them, and a set of modes shows the geometry it belongs to.
     pub fn set_section(&mut self, index: usize) {
+        #[cfg(all(
+            feature = "calculation",
+            not(any(target_arch = "wasm32", target_os = "android"))
+        ))]
+        if self.calculation().is_some() {
+            use calculation::ResultView;
+            let view = match self.sections().get(index) {
+                Some(Section::Frames(f)) if f.kind == FrameSetKind::Optimization => {
+                    ResultView::Optimization
+                }
+                Some(Section::Frames(_)) => ResultView::Structure,
+                Some(Section::Vibrations(_)) => ResultView::Frequencies,
+                None => return,
+            };
+            if let Err(message) = self.set_calculation_view(view) {
+                self.error = Some(message);
+            }
+            return;
+        }
+        self.load_section(index);
+    }
+
+    fn load_section(&mut self, index: usize) {
         let Some(molecule) = &mut self.molecule else {
             return;
         };
         if molecule.section == Some(index) {
             return;
         }
-        let Some(section) = molecule.sections.get(index).cloned() else {
+        let Some(section) = molecule.sections.get(index) else {
             return;
         };
-        let previous = molecule.section.map(|s| molecule.sections[s].clone());
+        let previous = molecule.section.map(|s| &molecule.sections[s]);
         molecule.section = Some(index);
+        molecule.frequency_only = None;
+        molecule.paused_phase = None;
         match section {
             Section::Frames(set) => {
                 let frame = if set.frames.contains(&molecule.frame) {
@@ -958,7 +1116,14 @@ impl Viewer {
             }
             Section::Vibrations(vibrations) => {
                 molecule.positions = vibrations.positions.clone();
-                if let Some(frame) = vibrations.frame {
+                if let Some(frame) = vibrations.frame
+                    && frame != molecule.frame
+                {
+                    // The mode's geometry is authoritative, but exports also
+                    // need the linked frame's comment and unit cell.
+                    let metadata = molecule.trajectory.read_frame(frame).ok();
+                    molecule.cell = metadata.as_ref().and_then(|f| f.cell);
+                    molecule.comment = metadata.map(|f| f.comment).unwrap_or_default();
                     molecule.frame = frame;
                 }
                 if molecule.mode.take().is_some() {
@@ -1003,6 +1168,28 @@ impl Viewer {
         }
     }
 
+    /// Prefer the closest complete set when an optimization also contains
+    /// thermal frequency lists without vectors.
+    pub fn nearest_frequencies(&self) -> Option<usize> {
+        self.sections()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, section)| {
+                let Section::Vibrations(v) = section else {
+                    return None;
+                };
+                let has_vectors = v.modes.iter().any(|m| !m.displacements.is_empty());
+                Some((
+                    !has_vectors,
+                    v.frame
+                        .map_or(usize::MAX, |frame| frame.abs_diff(self.frame())),
+                    i,
+                ))
+            })
+            .min()
+            .map(|(_, _, i)| i)
+    }
+
     pub fn mode(&self) -> Option<usize> {
         self.molecule
             .as_ref()?
@@ -1011,9 +1198,15 @@ impl Viewer {
             .map(|(index, _)| *index)
     }
 
-    /// Animates a mode of the set looked at, or with `None` stops on its geometry.
+    /// Index in the table, including an entry from a frequency-only report.
+    pub fn selected_frequency(&self) -> Option<usize> {
+        self.mode().or(self.molecule.as_ref()?.frequency_only)
+    }
+
+    /// Selects a frequency and animates it when the vectors were printed.
+    /// With `None` the viewer stops on the equilibrium geometry.
     pub fn set_mode(&mut self, index: Option<usize>) {
-        if index == self.mode() {
+        if index == self.selected_frequency() {
             return;
         }
         let Some(vibrations) = self.vibrations() else {
@@ -1021,26 +1214,85 @@ impl Viewer {
         };
         let mode = match index {
             Some(index) => match vibrations.modes.get(index) {
-                Some(mode) => Some((index, mode.normalized())),
-                None => return,
+                Some(mode) if mode.displacements.is_empty() => None,
+                Some(mode) if mode.displacements.len() == vibrations.positions.len() => {
+                    Some((index, mode.normalized()))
+                }
+                _ => return,
             },
             None => None,
         };
-        let positions = vibrations.positions.clone();
-        let frame = vibrations.frame;
+        // The selected section has already set the equilibrium positions.
+        // A purely static selection only changes the highlighted row.
+        let changed = self.mode().is_some() || mode.is_some();
         let molecule = self.molecule.as_mut().expect("has vibrations");
-        molecule.positions = positions;
-        if let Some(frame) = frame {
-            molecule.frame = frame;
-        }
+        molecule.frequency_only = index.filter(|_| mode.is_none());
+        molecule.paused_phase = None;
+        molecule.phase_offset = 0.;
         molecule.mode = mode;
-        self.vibration_stale = true;
-        self.geometry_changed();
+        if changed {
+            self.vibration_stale = true;
+            self.geometry_changed();
+        }
     }
 
     /// Whether the picture changes with time, so that it needs drawing again.
     pub fn is_animating(&self) -> bool {
-        self.mode().is_some() && self.amplitude > 0.0
+        self.mode().is_some() && self.paused_phase().is_none() && self.amplitude > 0.0
+    }
+
+    /// Held phase in degrees. Changes to the period do not move a held pose.
+    pub fn paused_phase(&self) -> Option<f64> {
+        self.molecule.as_ref()?.paused_phase.map(|x| x * 360.)
+    }
+
+    pub fn hold_phase(&mut self, degrees: f64) {
+        if degrees.is_finite()
+            && let Some(m) = &mut self.molecule
+            && m.mode.is_some()
+        {
+            m.paused_phase = Some(degrees.clamp(0., 360.) / 360.);
+        }
+    }
+
+    pub fn toggle_vibration_pause(&mut self, time: f64) {
+        let Some(m) = &mut self.molecule else { return };
+        if m.mode.is_none() || !time.is_finite() {
+            return;
+        }
+        let now = time / self.period.max(0.05);
+        if let Some(phase) = m.paused_phase.take() {
+            m.phase_offset = (phase - now).rem_euclid(1.);
+        } else {
+            m.paused_phase = Some((now + m.phase_offset).rem_euclid(1.));
+        }
+    }
+
+    /// While playing, actions use the equilibrium geometry. An explicit pause
+    /// makes the exact on-screen pose available to export, editing and xTB.
+    fn snapshot_position(&self, atom: usize) -> Option<Vec3> {
+        let m = self.molecule.as_ref()?;
+        let mut p = Vec3::from(*m.positions.get(atom)?);
+        if m.paused_phase.is_some()
+            && let Some((_, mode)) = &m.mode
+        {
+            p += Vec3::from(*mode.get(atom)?) * self.displacement(0.);
+        }
+        Some(p)
+    }
+
+    fn snapshot_positions(&self) -> Vec<[f32; 3]> {
+        if self.paused_phase().is_some() {
+            self.displayed_positions(0.)
+                .into_iter()
+                .map(|p| p.to_array())
+                .collect()
+        } else {
+            self.molecule
+                .as_ref()
+                .map(|m| m.positions.clone())
+                .unwrap_or_default()
+        }
     }
 
     fn vibration_extent(&self) -> f32 {
@@ -1051,7 +1303,11 @@ impl Viewer {
         if self.mode().is_none() {
             return 0.0;
         }
-        let phase = (std::f64::consts::TAU * time / self.period.max(0.05)).sin() as f32;
+        let m = self.molecule.as_ref().unwrap();
+        let cycles = m
+            .paused_phase
+            .unwrap_or_else(|| (time / self.period.max(0.05) + m.phase_offset).rem_euclid(1.));
+        let phase = (std::f64::consts::TAU * cycles).sin() as f32;
         self.amplitude * phase
     }
 
@@ -1116,9 +1372,18 @@ impl Viewer {
 
     /// Partial charges by scheme, those of a force field last.
     pub fn charge_sets(&self) -> &[ChargeSet] {
-        let Some(molecule) = &self.molecule else { return &[] };
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        if molecule.calculation.as_ref().is_some_and(|c| c.final_frame != molecule.frame) {
+        let Some(molecule) = &self.molecule else {
+            return &[];
+        };
+        #[cfg(all(
+            feature = "calculation",
+            not(any(target_arch = "wasm32", target_os = "android"))
+        ))]
+        if molecule
+            .calculation
+            .as_ref()
+            .is_some_and(|c| c.final_frame != molecule.frame)
+        {
             return &[];
         }
         &molecule.charges
@@ -1222,10 +1487,20 @@ impl Viewer {
         }
     }
 
+    pub fn has_explicit_bonds(&self) -> bool {
+        self.molecule
+            .as_ref()
+            .is_some_and(|m| m.topology.bond_orders.is_some())
+    }
+
     /// Finds the bonds again from the covalent radii, for the geometry shown.
     pub fn rebond(&mut self) {
-        if let Some(molecule) = &mut self.molecule {
-            let bonds = detect_bonds(&molecule.topology.elements, &molecule.positions);
+        if let Some(molecule) = &mut self.molecule
+            && molecule.topology.bond_orders.is_none()
+        {
+            let bonds = self
+                .appearance
+                .find_bonds(&molecule.topology.elements, &molecule.positions);
             if bonds != molecule.topology.bonds {
                 molecule.topology.bonds = bonds;
                 self.stale = Stale::Scene;
@@ -1234,10 +1509,13 @@ impl Viewer {
     }
 
     pub fn auto_rebond(&self) -> bool {
-        self.auto_rebond
+        self.auto_rebond && !self.has_explicit_bonds()
     }
 
     pub fn set_auto_rebond(&mut self, on: bool) {
+        if self.has_explicit_bonds() {
+            return;
+        }
         self.auto_rebond = on;
         if on {
             self.rebond();
@@ -1246,7 +1524,10 @@ impl Viewer {
 
     fn geometry_changed(&mut self) {
         self.stale = self.stale.max(Stale::Positions);
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        #[cfg(all(
+            feature = "calculation",
+            not(any(target_arch = "wasm32", target_os = "android"))
+        ))]
         if self.calculation().is_some() && matches!(self.coloring, Coloring::Charge(_)) {
             self.stale = Stale::Scene;
         }
@@ -1273,7 +1554,7 @@ impl Viewer {
 
     /// Follow the displayed displacement, leaving measurements on the reference geometry.
     pub fn pick_at(&self, time: f64, origin: Vec3, direction: Vec3) -> Option<usize> {
-        if self.is_animating() {
+        if self.mode().is_some() {
             pick_atom(&self.displayed_positions(time), &self.radii, origin, direction)
         } else {
             self.pick(origin, direction)
@@ -1322,8 +1603,7 @@ impl Viewer {
     pub fn selection_label(&self) -> Option<String> {
         match *self.selection.as_slice() {
             [atom] => {
-                let molecule = self.molecule.as_ref()?;
-                let [x, y, z] = *molecule.positions.get(atom)?;
+                let [x, y, z] = self.snapshot_position(atom)?.to_array();
                 Some(format!(
                     "{}  x {x:.4}  y {y:.4}  z {z:.4} Å",
                     self.atom_name(atom)
@@ -1357,9 +1637,7 @@ impl Viewer {
 
     /// A distance in angstroms, an angle or a dihedral in degrees, for the geometry shown.
     pub fn measure(&self, atoms: &[usize]) -> Option<f32> {
-        let molecule = self.molecule.as_ref()?;
-        let at = |i: usize| molecule.positions.get(i).map(|&p| Vec3::from(p));
-        let points: Option<Vec<Vec3>> = atoms.iter().map(|&i| at(i)).collect();
+        let points: Option<Vec<Vec3>> = atoms.iter().map(|&i| self.snapshot_position(i)).collect();
         measure(&points?)
     }
 
@@ -1405,23 +1683,17 @@ impl Viewer {
                     }
                     Coloring::Element => None,
                 };
-                let (radii, colors, bonds) = self.styled_atoms(&molecule.topology, charges);
+                let (radii, colors) = self.styled_atoms(&molecule.topology, charges);
+                let (bonds, bond_radii) =
+                    self.styled_bonds(&molecule.topology, &molecule.positions);
                 let radius = self.style.bond_radius() * self.appearance.bond_scale;
-                let bond_radii: Vec<f32> = if self.style.shows_bond_orders() {
-                    bond_orders(&molecule.topology.elements, &molecule.positions, bonds)
-                        .into_iter()
-                        .map(|order| radius * gaussview_thickness(order))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
                 renderer.set_scene(
                     device,
                     SceneData {
                         positions: &molecule.positions,
                         radii: &radii,
                         colors: &colors,
-                        bonds,
+                        bonds: &bonds,
                         bond_radius: radius,
                         bond_color: self.bond_color(),
                         bond_radii: &bond_radii,
@@ -1461,9 +1733,19 @@ impl Viewer {
         }
         // A new scene has no mode on the GPU.
         if let (true, Some(molecule)) = (new_scene || self.vibration_stale, &self.molecule) {
+            let mut visible_mode = Vec::new();
             let vibration = molecule.mode.as_ref().map(|(_, mode)| VibrationData {
                 positions: &molecule.positions,
-                mode,
+                mode: if self.appearance.hidden_elements.is_empty() {
+                    mode
+                } else {
+                    visible_mode.extend(
+                        mode.iter()
+                            .zip(&self.radii)
+                            .map(|(&m, &r)| if r > 0. { m } else { [0.; 3] }),
+                    );
+                    &visible_mode
+                },
             });
             renderer.set_vibration(device, vibration);
         }
@@ -1487,7 +1769,7 @@ impl Viewer {
             } else {
                 center_of_mass(&molecule.positions, &molecule.topology)
             };
-            let (mut radii, _, _) = self.styled_atoms(&molecule.topology, None);
+            let (mut radii, _) = self.styled_atoms(&molecule.topology, None);
             // Reserve the animation's full swing when fitting a selected normal mode.
             if let Some((_, mode)) = &molecule.mode {
                 for (radius, displacement) in radii.iter_mut().zip(mode) {
@@ -1527,6 +1809,9 @@ fn pick_atom<P: Copy + Into<Vec3>>(
         .enumerate()
         .filter_map(|(i, &p)| {
             let radius = radii.get(i).copied().unwrap_or(0.3);
+            if radius <= 0. {
+                return None;
+            }
             let to = p.into() - origin;
             let along = to.dot(direction);
             let miss2 = to.cross(direction).length_squared();
@@ -1582,52 +1867,6 @@ fn untyped_radius(style: AtomStyle) -> f32 {
     style.atom_radius(Element(6))
 }
 
-/// Radii, colours and bonds to draw; with charges, colours show them instead of elements.
-fn style_atoms<'a>(
-    style: AtomStyle,
-    topology: &'a Topology,
-    charges: Option<&[f32]>,
-) -> (Vec<f32>, Vec<[u8; 4]>, &'a [[u32; 2]]) {
-    let elements = &topology.elements;
-    // Whether the atoms have numeric types, as from LAMMPS.
-    let typed = topology.types.len() == elements.len() && !topology.types.is_empty();
-    let radii = elements
-        .iter()
-        .map(|&element| style.atom_radius(element))
-        // Dummies and extra points are no atoms: keep them small. An atom with a type but no
-        // element yet is a real one, drawn as carbon is.
-        .enumerate()
-        .map(|(i, radius)| match (elements[i], typed) {
-            (Element::UNKNOWN, true) => untyped_radius(style),
-            (Element::UNKNOWN, false) => radius.min(UNKNOWN_RADIUS),
-            _ => radius,
-        })
-        .collect();
-    // Symmetric about zero, so that white is neutral.
-    let charge_scale = charges.map(|q| q.iter().fold(0.1_f32, |m, c| m.max(c.abs())));
-    let colors = elements
-        .iter()
-        .enumerate()
-        .map(|(i, &element)| {
-            let [r, g, b] = match (charges.zip(charge_scale), style, element, typed) {
-                (Some((q, scale)), ..) => charge_color(q[i], scale),
-                (_, _, Element::UNKNOWN, true) => {
-                    TYPE_COLORS[topology.types[i] as usize % TYPE_COLORS.len()]
-                }
-                (_, AtomStyle::GaussView, _, _) => gaussview_color(element),
-                _ => element.color(),
-            };
-            [r, g, b, 255]
-        })
-        .collect();
-    let bonds = if style == AtomStyle::Spacefill {
-        &[][..]
-    } else {
-        &topology.bonds
-    };
-    (radii, colors, bonds)
-}
-
 /// From red for the most negative charge through white to blue for the most positive.
 fn charge_color(charge: f32, scale: f32) -> [u8; 3] {
     let t = (charge / scale).clamp(-1.0, 1.0);
@@ -1638,6 +1877,18 @@ fn charge_color(charge: f32, scale: f32) -> [u8; 3] {
     };
     let white = 245.0;
     toward.map(|c: f32| (white + (c - white) * t.abs()).round() as u8)
+}
+
+fn topology_charges(sets: Vec<ChargeSet>, topology: &Topology) -> Vec<ChargeSet> {
+    let mut sets = charge_sets(sets, &topology.charges);
+    if topology.formal_charges.iter().any(|&q| q != 0) {
+        sets.push(ChargeSet {
+            scheme: "Formal".to_owned(),
+            frame: None,
+            charges: topology.formal_charges.iter().map(|&q| q as f32).collect(),
+        });
+    }
+    sets
 }
 
 /// The charge sets of a file, with those of the topology, as from a force field, last.
@@ -1659,7 +1910,7 @@ const GAUSSVIEW_BOND: [u8; 4] = [110, 110, 110, 255];
 /// thickness alone.
 fn gaussview_thickness(order: molviz_core::BondOrder) -> f32 {
     match order {
-        molviz_core::BondOrder::Single => 1.0,
+        molviz_core::BondOrder::Single | molviz_core::BondOrder::Amide => 1.0,
         molviz_core::BondOrder::Aromatic => 1.3,
         molviz_core::BondOrder::Double => 1.6,
         molviz_core::BondOrder::Triple => 2.1,
@@ -1777,10 +2028,12 @@ mod tests {
     #[test]
     fn spacefill_has_no_bonds_and_larger_atoms() {
         let topology = Topology::new(vec![Element(6), Element(1)], vec![[0, 1]]);
-        let (ball, _, bonds) = style_atoms(AtomStyle::BallAndStick, &topology, None);
-        assert_eq!(bonds, [[0, 1]]);
-        let (fill, _, bonds) = style_atoms(AtomStyle::Spacefill, &topology, None);
-        assert!(bonds.is_empty());
+        let mut v = Viewer::new();
+        let (ball, _) = v.styled_atoms(&topology, None);
+        assert_eq!(&*v.styled_bonds(&topology, &[[0.; 3]; 2]).0, &[[0, 1]]);
+        v.set_style(AtomStyle::Spacefill);
+        let (fill, _) = v.styled_atoms(&topology, None);
+        assert!(v.styled_bonds(&topology, &[[0.; 3]; 2]).0.is_empty());
         assert!(fill[0] > ball[0]);
         assert!(ball[1] > BOND_RADIUS);
     }
@@ -1832,6 +2085,48 @@ mod tests {
     }
 
     #[test]
+    fn frequency_first_document_uses_the_linked_geometry_and_frame_metadata() {
+        let mut result = molviz_io::open(Box::new(Cursor::new(TWO_FRAMES.as_bytes()))).unwrap();
+        let spectrum = |frame, distance| {
+            Section::Vibrations(Vibrations {
+                frame: Some(frame),
+                positions: vec![[0.; 3], [distance, 0., 0.]],
+                modes: vec![Mode {
+                    frequency: 2100.,
+                    displacements: vec![[1., 0., 0.], [-1., 0., 0.]],
+                    ..Default::default()
+                }],
+            })
+        };
+        result.sections = vec![spectrum(1, 1.30001), spectrum(0, 1.2)];
+        let mut viewer = Viewer::new();
+        viewer.show("compound", Ok(result));
+        viewer.set_mode(Some(0));
+        let first = viewer.export_structure().unwrap();
+        assert_eq!(first.frame, 1);
+        assert_eq!(first.comment, "second");
+        assert_eq!(first.positions[1][0], 1.30001);
+        viewer.set_section(1);
+        let second = viewer.export_structure().unwrap();
+        assert_eq!(second.frame, 0);
+        assert_eq!(second.comment, "first");
+        assert_eq!(second.positions[1][0], 1.2);
+    }
+
+    #[cfg(feature = "orca")]
+    #[test]
+    fn returning_to_the_only_frame_keeps_a_standalone_hessian_accessible() {
+        let mut v = viewer(include_str!("../../io/tests/data/hydrogen.orca.hess"));
+        v.set_mode(Some(0));
+        assert!(v.is_animating());
+        v.set_frame(0);
+        assert!(!v.is_animating());
+        assert!(v.vibrations().is_some());
+        v.set_mode(Some(0));
+        assert!(v.is_animating());
+    }
+
+    #[test]
     fn a_set_of_modes_moves_to_its_frame() {
         let mut viewer = with_sections();
         viewer.set_section(2);
@@ -1853,6 +2148,28 @@ mod tests {
     }
 
     #[test]
+    fn a_frequency_without_vectors_can_be_selected_without_animating() {
+        let mut v = with_sections();
+        let Section::Vibrations(set) = &mut v.molecule.as_mut().unwrap().sections[2] else {
+            panic!()
+        };
+        let mut thermal = set.modes[0].clone();
+        thermal.displacements.clear();
+        set.modes.push(thermal);
+        let last = set.modes.len() - 1;
+        v.set_section(2);
+        v.set_mode(Some(0));
+        assert!(v.is_animating());
+        v.set_mode(Some(last));
+        assert_eq!(v.selected_frequency(), Some(last));
+        assert_eq!(v.mode(), None);
+        assert!(!v.is_animating());
+        assert_eq!(v.displayed_positions(0.), v.displayed_positions(0.35));
+        v.set_section(1);
+        assert_eq!(v.selected_frequency(), None);
+    }
+
+    #[test]
     fn a_frame_ends_the_mode_and_goes_back_to_the_frames() {
         let mut viewer = with_sections();
         viewer.set_section(2);
@@ -1866,6 +2183,40 @@ mod tests {
         );
         viewer.set_mode(Some(0));
         assert_eq!(viewer.mode(), None, "no modes in an optimization");
+    }
+
+    #[test]
+    fn holding_a_mode_exports_and_measures_the_displayed_pose_then_resumes_in_phase() {
+        let mut viewer = with_sections();
+        viewer.set_section(2);
+        viewer.set_mode(Some(0));
+        let time = DEFAULT_PERIOD / 4.;
+        let shown = viewer.displayed_positions(time);
+        assert_ne!(
+            viewer.export_structure().unwrap().positions[0],
+            shown[0].to_array()
+        );
+        viewer.toggle_vibration_pause(time);
+        assert!(!viewer.is_animating());
+        assert_eq!(viewer.displayed_positions(time + 0.64), shown);
+        assert_eq!(
+            viewer.export_structure().unwrap().positions[0],
+            shown[0].to_array()
+        );
+        assert_eq!(viewer.measure(&[0, 1]), Some(shown[0].distance(shown[1])));
+        #[cfg(feature = "editor")]
+        assert_eq!(StructureEditor::new(Some(&viewer)).position(0), shown[0]);
+        viewer.hold_phase(270.);
+        viewer.period = 2.;
+        let held = viewer.displayed_positions(55.);
+        assert!(held[0].x < 0.);
+        viewer.toggle_vibration_pause(55.);
+        assert_eq!(viewer.displayed_positions(55.), held);
+        assert!(viewer.is_animating());
+        viewer.hold_phase(90.);
+        viewer.set_mode(None);
+        assert_eq!(viewer.paused_phase(), None);
+        assert_eq!(viewer.export_structure().unwrap().positions[0], [0.; 3]);
     }
 
     #[test]
@@ -1904,6 +2255,7 @@ mod tests {
         assert_eq!(viewer.num_bonds(), 0);
     }
 
+    #[cfg(feature = "lammps")]
     #[test]
     fn types_get_elements_and_bonds_follow() {
         let dump = "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\nITEM: BOX BOUNDS pp pp pp\n0 9\n0 9\n0 9\n\
@@ -1924,6 +2276,7 @@ mod tests {
         assert_eq!(viewer.frame_at(SeriesAxis::Time), None);
     }
 
+    #[cfg(feature = "lammps")]
     #[test]
     fn a_project_remembers_its_data_set_and_types() {
         let root = std::env::temp_dir().join(format!("molviz-project-{}", std::process::id()));
@@ -1971,6 +2324,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "lammps")]
     #[test]
     fn type_presets() {
         let root = std::env::temp_dir().join(format!("molviz-presets-{}", std::process::id()));

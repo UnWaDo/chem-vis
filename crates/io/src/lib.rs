@@ -1,30 +1,49 @@
 //! File format detection and parsers.
 
+#[cfg(feature = "md")]
 mod cell;
 mod dataset;
+#[cfg(feature = "md")]
 mod dcd;
+pub mod export;
+#[cfg(feature = "gaussian")]
 mod gaussian;
+#[cfg(feature = "h5md")]
 mod h5md;
+#[cfg(feature = "lammps")]
 mod lammps;
+#[cfg(feature = "md")]
 mod openmm;
+#[cfg(feature = "orca")]
 mod orca;
+#[cfg(feature = "orca")]
+mod orca_hess;
+#[cfg(feature = "md")]
 mod pdb;
 pub mod project;
-mod steps;
 mod source;
+#[cfg(any(feature = "orca", feature = "gaussian"))]
+mod steps;
+#[cfg(feature = "structures")]
+mod structures;
+#[cfg(any(feature = "orca", feature = "gaussian"))]
 mod summary;
 mod text;
+#[cfg(feature = "orbitals")]
 mod volume;
+#[cfg(feature = "orbitals")]
 pub use volume::open_xtb_molden;
+#[cfg(feature = "md")]
 mod xtc;
 mod xyz;
+pub use xyz::{validate_xyz_pattern, xyz_energies};
 
 use std::io::{self, Read, SeekFrom};
 
 use molviz_core::{CalcResult, Series};
 use molviz_vfs::ReadSeek;
 
-pub use dataset::{companion_candidates, open_with_neighbors};
+pub use dataset::{companion_candidates, open_with_neighbors, open_with_neighbors_if};
 
 /// How many leading bytes format detection looks at.
 /// How much of a file tells its format.
@@ -33,6 +52,8 @@ pub const HEAD_SIZE: u64 = 8192;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Xyz,
+    Sdf,
+    Mol2,
     H5md,
     Cube,
     Fchk,
@@ -70,17 +91,17 @@ pub enum ParseError {
     #[error("could not read the file: {0}")]
     Io(#[from] io::Error),
     #[error(
-        "the file format is not recognised; supported are xyz (also from xtb and CREST), ORCA \
+        "the file format is not recognised; supported are XYZ, SDF, MOL, MOL2, ORCA \
          and Gaussian output, PDB, DCD, XTC, H5MD, Cube, FCHK, Molden, and LAMMPS data and dump files"
     )]
     UnknownFormat,
+    #[error("The {0:?} reader is disabled. See Settings > Modules.")]
+    Disabled(Format),
     #[error("this is the {program} output, which has no coordinates; open {instead}")]
     NoCoordinates {
         program: &'static str,
         instead: &'static str,
     },
-    #[error("ORCA Hessian companion file: open the matching ORCA output to view its printed geometry and modes")]
-    HessianCompanion,
     #[error("the file has no complete geometries")]
     NoFrames,
     #[error("line {line}: {message}")]
@@ -89,46 +110,76 @@ pub enum ParseError {
 
 /// Determines the format from the first bytes of a file, whatever its name.
 pub fn detect_format(head: &[u8]) -> Option<Format> {
+    #[cfg(feature = "h5md")]
     if head.starts_with(b"\x89HDF\r\n\x1a\n") {
         return Some(Format::H5md);
     }
-    if dcd::looks_like_dcd(head) {
-        return Some(Format::Dcd);
-    }
-    if xtc::looks_like_xtc(head) {
-        return Some(Format::Xtc);
+    #[cfg(feature = "md")]
+    {
+        if dcd::looks_like_dcd(head) {
+            return Some(Format::Dcd);
+        }
+        if xtc::looks_like_xtc(head) {
+            return Some(Format::Xtc);
+        }
     }
     let text = String::from_utf8_lossy(head);
+    #[cfg(feature = "structures")]
+    if let Some(format) = structures::detect(&text) {
+        return Some(format);
+    }
+    #[cfg(feature = "orbitals")]
     if let Some(format) = volume::detect(&text) {
         return Some(format);
     }
     // ORCA and CREST print the banners of programs they call, so look for them first.
-    let format = if text.trim_start().lines().next().is_some_and(|line| line.trim_end() == "$orca_hessian_file") {
-        Format::OrcaHessian
-    } else if orca::looks_like_orca(&text) {
-        Format::Orca
-    } else if gaussian::looks_like_gaussian(&text) {
-        Format::Gaussian
-    } else if text.contains("C R E S T") {
-        Format::CrestLog
-    } else if text.contains("x T B") {
-        Format::XtbLog
-    } else if lammps::looks_like_dump(&text) {
-        Format::LammpsDump
-    } else if lammps::looks_like_log(&text) {
-        Format::LammpsLog
-    } else if openmm::looks_like_csv(&text) {
-        Format::OpenMmCsv
-    } else if lammps::looks_like_data(&text) {
-        Format::LammpsData
-    } else if pdb::looks_like_pdb(&text) {
-        Format::Pdb
-    } else if xyz::looks_like_xyz(head) {
-        Format::Xyz
-    } else {
-        return None;
-    };
-    Some(format)
+    #[cfg(feature = "orca")]
+    {
+        if text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .lines()
+            .next()
+            .is_some_and(|line| line.trim_end() == "$orca_hessian_file")
+        {
+            return Some(Format::OrcaHessian);
+        }
+        if orca::looks_like_orca(&text) {
+            return Some(Format::Orca);
+        }
+    }
+    #[cfg(feature = "gaussian")]
+    if gaussian::looks_like_gaussian(&text) {
+        return Some(Format::Gaussian);
+    }
+    if text.contains("C R E S T") {
+        return Some(Format::CrestLog);
+    }
+    if text.contains("x T B") {
+        return Some(Format::XtbLog);
+    }
+    #[cfg(feature = "lammps")]
+    {
+        if lammps::looks_like_dump(&text) {
+            return Some(Format::LammpsDump);
+        }
+        if lammps::looks_like_log(&text) {
+            return Some(Format::LammpsLog);
+        }
+    }
+    #[cfg(feature = "md")]
+    if openmm::looks_like_csv(&text) {
+        return Some(Format::OpenMmCsv);
+    }
+    #[cfg(feature = "lammps")]
+    if lammps::looks_like_data(&text) {
+        return Some(Format::LammpsData);
+    }
+    #[cfg(feature = "md")]
+    if pdb::looks_like_pdb(&text) {
+        return Some(Format::Pdb);
+    }
+    xyz::looks_like_xyz(head).then_some(Format::Xyz)
 }
 
 /// The format of a file, from its first bytes.
@@ -141,8 +192,17 @@ pub fn detect_file_format(file: &mut dyn ReadSeek) -> Result<Option<Format>, Par
 }
 
 /// Detects the format of a file and reads it. Frames of trajectories are read later, on demand.
-pub fn open(mut file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
+pub fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
+    open_if(file, |_| true)
+}
+
+/// Applies the reader policy before parsing or loading a trajectory.
+pub fn open_if(
+    mut file: Box<dyn ReadSeek>,
+    enabled: impl Fn(Format) -> bool,
+) -> Result<CalcResult, ParseError> {
     match detect_file_format(file.as_mut())? {
+        Some(format) if !enabled(format) => Err(ParseError::Disabled(format)),
         Some(format) => open_as(format, file),
         None => Err(ParseError::UnknownFormat),
     }
@@ -161,16 +221,28 @@ fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseE
         (file, Some(source))
     };
     let mut result = match format {
+        #[cfg(feature = "h5md")]
         Format::H5md => h5md::open(file),
+        #[cfg(feature = "orbitals")]
         Format::Cube | Format::Fchk | Format::Molden => volume::open(format, file),
         Format::Xyz => xyz::open(file),
+        #[cfg(feature = "structures")]
+        Format::Sdf | Format::Mol2 => structures::open(format, file),
+        #[cfg(feature = "orca")]
         Format::Orca => orca::open(file),
-        Format::OrcaHessian => Err(ParseError::HessianCompanion),
+        #[cfg(feature = "orca")]
+        Format::OrcaHessian => orca_hess::open(file),
+        #[cfg(feature = "gaussian")]
         Format::Gaussian => gaussian::open(file),
+        #[cfg(feature = "md")]
         Format::Pdb => pdb::open(file),
+        #[cfg(feature = "md")]
         Format::Dcd => dcd::open(file),
+        #[cfg(feature = "md")]
         Format::Xtc => xtc::open(file),
+        #[cfg(feature = "lammps")]
         Format::LammpsData => lammps::open_data(file),
+        #[cfg(feature = "lammps")]
         Format::LammpsDump => lammps::open_dump(file),
         Format::XtbLog => Err(ParseError::NoCoordinates {
             program: "console xtb",
@@ -188,6 +260,8 @@ fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseE
             program: "OpenMM reporter",
             instead: "the trajectory (DCD, XTC or PDB) next to it",
         }),
+        #[allow(unreachable_patterns)]
+        _ => Err(ParseError::Disabled(format)),
     }?;
     result.source = source;
     Ok(result)
@@ -196,7 +270,9 @@ fn open_as(format: Format, file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseE
 /// The logged quantities of log.lammps or an OpenMM CSV; nothing for other formats.
 pub fn read_series(mut file: Box<dyn ReadSeek>) -> Result<Vec<Series>, ParseError> {
     match detect_file_format(file.as_mut())? {
+        #[cfg(feature = "lammps")]
         Some(Format::LammpsLog) => lammps::read_log(file),
+        #[cfg(feature = "md")]
         Some(Format::OpenMmCsv) => openmm::read_csv(file),
         _ => Ok(Vec::new()),
     }
@@ -238,6 +314,15 @@ mod tests {
             ("%PDF-1.7\n", None),
         ];
         for (head, format) in cases {
+            let format = format.filter(|f| match f {
+                Format::Orca | Format::OrcaHessian => cfg!(feature = "orca"),
+                Format::Gaussian => cfg!(feature = "gaussian"),
+                Format::Pdb | Format::OpenMmCsv => cfg!(feature = "md"),
+                Format::LammpsDump | Format::LammpsLog | Format::LammpsData => {
+                    cfg!(feature = "lammps")
+                }
+                _ => true,
+            });
             assert_eq!(detect_format(head.as_bytes()), format, "{head:?}");
         }
     }

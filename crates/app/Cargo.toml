@@ -4,10 +4,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["editor", "view", "calculation", "plugins", "orca", "gaussian", "structures", "lammps", "md", "h5md", "orbitals"]
+editor = []
+view = []
+calculation = ["gaussian", "orbitals"]
+plugins = ["dep:molviz-modules", "dep:serde_json", "dep:base64"]
+orca = ["molviz-io/orca"]
+gaussian = ["molviz-io/gaussian"]
+lammps = ["molviz-io/lammps"]
+md = ["molviz-io/md"]
+h5md = ["molviz-io/h5md"]
+orbitals = ["molviz-io/orbitals"]
+structures = ["molviz-io/structures"]
+
 [dependencies]
 glam.workspace = true
 molviz-core.workspace = true
 molviz-io.workspace = true
+molviz-modules = { workspace = true, optional = true }
+serde_json = { version = "1", optional = true }
 molviz-render.workspace = true
 molviz-vfs.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -15,7 +31,9 @@ toml = "1"
 wgpu.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+base64 = { version = "0.23", optional = true }
 web-sys = { version = "0.3", features = ["Window", "Storage"] }
 
 [dev-dependencies]
+wat = "1"
 pollster.workspace = true

@@ -4,6 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["editor", "view", "calculation", "plugins", "orca", "gaussian", "structures", "lammps", "md", "h5md", "orbitals"]
+editor = ["molviz-app/editor"]
+view = ["molviz-app/view"]
+calculation = ["molviz-app/calculation"]
+plugins = ["molviz-app/plugins"]
+orca = ["molviz-app/orca"]
+gaussian = ["molviz-app/gaussian"]
+lammps = ["molviz-app/lammps"]
+md = ["molviz-app/md"]
+h5md = ["molviz-app/h5md"]
+orbitals = ["molviz-app/orbitals"]
+structures = ["molviz-app/structures"]
+
 [dependencies]
 eframe.workspace = true
 glam.workspace = true
@@ -12,6 +26,8 @@ molviz-app.workspace = true
 molviz-core.workspace = true
 molviz-render.workspace = true
 molviz-vfs.workspace = true
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 
 [dev-dependencies]
 png = "0.18"

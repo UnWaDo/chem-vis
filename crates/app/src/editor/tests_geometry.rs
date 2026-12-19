@@ -11,9 +11,9 @@ fn chain() -> StructureEditor {
         [1.4, 1.5, 1.8],
         [9., 9., 9.],
     ];
-    e.geometry.elements = vec![Element(6); 7];
+    e.geometry.topology.elements = vec![Element(6); 7];
     e.geometry.groups = vec![0; 7];
-    e.geometry.bonds = vec![[0, 1], [1, 2], [2, 3], [0, 4], [3, 5]];
+    e.geometry.topology.bonds = vec![[0, 1], [1, 2], [2, 3], [0, 4], [3, 5]];
     e
 }
 fn near(a: f32, b: f32) {
@@ -29,7 +29,7 @@ fn picking_a_bond_prefers_the_near_endpoint_and_nearest_visible_segment() {
     assert_eq!(e.pick_bond(Vec3::new(1., 0., 4.), Vec3::Z), None);
     e.geometry.positions[0] = [0., 0., 1.];
     e.geometry.positions[3] = [1.4, 0., 1.];
-    e.geometry.bonds.push([0, 3]);
+    e.geometry.topology.bonds.push([0, 3]);
     assert_eq!(e.pick_bond(Vec3::new(1., 0., 4.), -Vec3::Z), Some([0, 3]));
 }
 
@@ -69,7 +69,7 @@ fn both_sides_and_last_side_reach_the_requested_internal_coordinate() {
 #[test]
 fn ring_and_degenerate_torsion_fail_without_mutation() {
     let mut e = chain();
-    e.geometry.bonds.push([0, 3]);
+    e.geometry.topology.bonds.push([0, 3]);
     e.geometry.selection = vec![0, 1, 2, 3];
     let before = e.xyz();
     assert!(e.set_internal(20., EditSides::Both).is_err());
@@ -91,7 +91,7 @@ fn templates_have_connected_finite_geometry_and_undo_as_one_command() {
             assert_eq!(e.element(i + 1), element);
             assert_eq!(e.position(i + 1), point);
         }
-        assert_eq!(preview.bonds().count(), e.geometry.bonds.len());
+        assert_eq!(preview.bonds().count(), e.geometry.topology.bonds.len());
         let n = e.geometry.positions.len();
         assert_eq!(e.selection().len(), n - 1);
         assert!(e.geometry.positions.iter().flatten().all(|x| x.is_finite()));
@@ -108,7 +108,7 @@ fn templates_have_connected_finite_geometry_and_undo_as_one_command() {
         }
         assert!(seen.into_iter().all(|v| v), "{f:?}");
         e.undo();
-        assert_eq!(e.geometry.elements, [Element(26)]);
+        assert_eq!(e.geometry.topology.elements, [Element(26)]);
         e.redo();
         assert_eq!(e.geometry.positions.len(), n);
     }
@@ -124,7 +124,10 @@ fn substituting_hydrogen_reindexes_the_host_and_preserves_the_attachment_vector(
         .unwrap();
     e.insert_fragment(Fragment::Cyano, Vec3::Y, Some(0));
     assert_eq!(preview.atoms()[0].1, e.position(1));
-    assert_eq!(e.geometry.elements, [Element(6), Element(6), Element(7)]);
+    assert_eq!(
+        e.geometry.topology.elements,
+        [Element(6), Element(6), Element(7)]
+    );
     assert_eq!(e.position(1).normalize(), Vec3::Y);
     assert!(e.geometry.neighbors(0).any(|i| i == 1));
     e.undo();
@@ -143,7 +146,7 @@ fn bond_side_drag_is_rigid_and_molecular_rotations_preserve_the_mass_center() {
     assert_eq!(e.position(1), Vec3::ZERO);
     e.undo();
     assert_eq!(e.position(5), b);
-    e.geometry.elements[0] = Element(79);
+    e.geometry.topology.elements[0] = Element(79);
     let original_center = e.mass_center();
     let destination = Vec3::new(5., -3., 2.);
     e.set_mass_center(destination).unwrap();
@@ -207,7 +210,7 @@ fn internal_preview_keeps_the_same_branches_through_extreme_values() {
             e.preview_internal(target, sides).unwrap();
             near(e.internal_value().unwrap(), target);
             e.finish_move();
-            assert_eq!(original.bonds, e.geometry.bonds);
+            assert_eq!(original.topology.bonds, e.geometry.topology.bonds);
             assert_eq!(e.undo.len(), 1);
             e.undo();
             assert_eq!(e.geometry.positions, original.positions);

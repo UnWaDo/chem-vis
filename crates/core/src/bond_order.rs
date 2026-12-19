@@ -6,10 +6,25 @@ use crate::Element;
 pub enum BondOrder {
     #[default]
     Single,
+    /// Tripos amide. A single bond in formats without an amide code.
+    Amide,
     Double,
     Triple,
     /// In a six-membered ring of bonds between single and double, as in benzene and pyridine.
     Aromatic,
+}
+
+impl BondOrder {
+    /// Tripos codes keep aromatic and amide bonds distinct from single ones.
+    pub fn tripos_code(self) -> &'static str {
+        match self {
+            Self::Single => "1",
+            Self::Double => "2",
+            Self::Triple => "3",
+            Self::Aromatic => "ar",
+            Self::Amide => "am",
+        }
+    }
 }
 
 /// Typical lengths of single, double and triple bonds between two elements, in angstroms; no

@@ -144,9 +144,10 @@ pub fn line_plot(
             (l.min(v), h.max(v))
         })
     };
-    let (x_low, x_high) = range(&mut finite().map(|p| p.0));
+    // Missing energies still have a real frame index on the horizontal axis.
+    let (x_low, x_high) = range(&mut points.iter().map(|p| p.0).filter(|x| x.is_finite()));
     let (y_low, y_high) = range(&mut finite().map(|p| p.1));
-    if !x_low.is_finite() {
+    if !x_low.is_finite() || !y_low.is_finite() {
         ui.allocate_exact_size(size, Sense::hover());
         return None;
     }
@@ -168,11 +169,27 @@ pub fn line_plot(
     // A point a pixel at most, so that long runs draw fast.
     let step = (points.len() / area.rect.width().max(1.0) as usize).max(1);
     let mut run = Vec::new();
-    for &(x, y) in points.iter().step_by(step) {
-        if x.is_finite() && y.is_finite() {
-            run.push(pos2(area.x(x), area.y(y)));
+    let flush = |run: &mut Vec<egui::Pos2>| {
+        if run.len() == 1 {
+            painter.circle_filled(run[0], 2.0, PLOT_COLOR);
         } else if !run.is_empty() {
-            painter.line(std::mem::take(&mut run), stroke);
+            painter.line(std::mem::take(run), stroke);
+        }
+        run.clear();
+    };
+    for (i, &(x, y)) in points.iter().enumerate() {
+        if x.is_finite() && y.is_finite() {
+            // Downsample within contiguous runs only. Never bridge a gap.
+            if run.is_empty()
+                || i % step == 0
+                || points
+                    .get(i + 1)
+                    .is_none_or(|p| !p.0.is_finite() || !p.1.is_finite())
+            {
+                run.push(pos2(area.x(x), area.y(y)));
+            }
+        } else if !run.is_empty() {
+            flush(&mut run);
         }
     }
     if points.len() < 200 {
@@ -180,7 +197,7 @@ pub fn line_plot(
             painter.circle_filled(pos2(area.x(x), area.y(y)), 2.0, PLOT_COLOR);
         }
     }
-    painter.line(run, stroke);
+    flush(&mut run);
     if let Some(&(x, y)) = current.and_then(|c| points.get(c)) {
         let at = area.x(x);
         painter.line_segment(
@@ -234,6 +251,16 @@ impl VibrationalSpectrum {
 
     pub fn intensity(self, mode: &Mode) -> Option<f64> {
         match self { Self::Ir => mode.ir_intensity, Self::Raman => mode.raman_activity }
+    }
+
+    pub fn has_lines(self, modes: &[Mode]) -> bool {
+        modes.iter().any(|mode| {
+            mode.frequency > 0.
+                && mode.frequency.is_finite()
+                && self
+                    .intensity(mode)
+                    .is_some_and(|v| v.is_finite() && v >= 0.)
+        })
     }
 }
 

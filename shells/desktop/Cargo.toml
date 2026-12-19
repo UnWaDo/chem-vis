@@ -4,6 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["editor", "view", "calculation", "plugins", "orca", "gaussian", "structures", "lammps", "md", "h5md", "orbitals"]
+editor = ["molviz-ui/editor"]
+view = ["molviz-ui/view"]
+calculation = ["molviz-ui/calculation"]
+plugins = ["molviz-ui/plugins"]
+orca = ["molviz-ui/orca"]
+gaussian = ["molviz-ui/gaussian"]
+lammps = ["molviz-ui/lammps"]
+md = ["molviz-ui/md"]
+h5md = ["molviz-ui/h5md"]
+orbitals = ["molviz-ui/orbitals"]
+structures = ["molviz-ui/structures"]
+
 [[bin]]
 name = "molviz"
 path = "src/main.rs"

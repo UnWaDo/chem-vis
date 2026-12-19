@@ -355,6 +355,7 @@ mod tests {
             f(grid.point([2, 3, 1]))
         );
     }
+    #[cfg(feature = "orbitals")]
     #[test]
     fn held_snapshot_keeps_its_color_and_is_not_drawn_twice() {
         let data = "grid\nfields\n1 0 0 0 2\n-2 1 0 0\n-2 0 1 0\n-2 0 0 1\n1 1 0 0 0\n-1 0 -1 0 -1 1 -1 1 1 0 1 0 1 1 1 1";

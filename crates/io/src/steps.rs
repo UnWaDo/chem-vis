@@ -8,6 +8,14 @@ use molviz_core::{
 
 use crate::ParseError;
 
+pub(crate) enum Block<T> {
+    Complete(T),
+    /// Not what was expected; the rest of the file may still be fine.
+    Invalid,
+    /// The file ends inside the block.
+    Cut,
+}
+
 /// The atoms of one printed geometry.
 pub(crate) type Geometry = (Vec<Element>, Vec<[f32; 3]>);
 
@@ -69,6 +77,7 @@ impl Steps {
     }
 
     /// The geometries that follow start a new section, of a kind not known yet.
+    #[cfg(any(test, feature = "gaussian"))]
     pub(crate) fn end_section(&mut self) {
         self.open = None;
     }
@@ -136,6 +145,13 @@ impl Steps {
         &self.frames[frame].positions
     }
 
+    #[cfg(feature = "orca")]
+    pub(crate) fn has_vibrations(&self, frame: usize) -> bool {
+        self.sections
+            .iter()
+            .any(|s| matches!(s, Section::Vibrations(v) if v.frame == Some(frame)))
+    }
+
     /// Adds a set of modes in file order. Sets that do not fit the system are dropped.
     pub(crate) fn add_vibrations(&mut self, vibrations: Vibrations) {
         let atoms = self.elements.len();
@@ -144,7 +160,7 @@ impl Steps {
             && vibrations
                 .modes
                 .iter()
-                .all(|mode| mode.displacements.len() == atoms);
+                .all(|mode| mode.displacements.is_empty() || mode.displacements.len() == atoms);
         if fits {
             self.sections.push(Section::Vibrations(vibrations));
         }

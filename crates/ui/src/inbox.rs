@@ -6,6 +6,11 @@ use molviz_vfs::Vfs;
 
 /// Something for the app to open, from a picker, another app or the system.
 pub enum Incoming {
+    /// A module installation (empty ID) or a file picked for a specific reader.
+    Extension {
+        id: String,
+        data: Result<Vec<u8>, String>,
+    },
     Cube {
         generation: u32,
         name: String,
@@ -30,6 +35,25 @@ pub enum Incoming {
     Failed(String),
     /// Clipboard text explicitly requested by the link form on platforms with native access.
     PasteLink(String),
+}
+
+impl Incoming {
+    pub fn extension(id: &str, file: impl std::io::Read) -> Self {
+        #[cfg(feature = "plugins")]
+        let data = {
+            use molviz_app::extensions::{MAX_INPUT, MAX_MODULE, read_bounded};
+            read_bounded(file, if id.is_empty() { MAX_MODULE } else { MAX_INPUT })
+        };
+        #[cfg(not(feature = "plugins"))]
+        let data = {
+            let _ = file;
+            Err("WebAssembly support is not included in this build".into())
+        };
+        Self::Extension {
+            id: id.into(),
+            data,
+        }
+    }
 }
 
 /// Where the platform puts what the app should open. It may be filled from any thread.

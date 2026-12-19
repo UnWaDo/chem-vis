@@ -2,22 +2,44 @@
 //! core.
 
 mod auxiliary;
-#[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+mod axes;
+#[cfg(all(
+    feature = "calculation",
+    not(any(target_arch = "wasm32", target_os = "android"))
+))]
 mod calculation;
-#[cfg(all(test,not(any(target_arch = "wasm32",target_os = "android"))))]
-mod desktop_test;
 mod color_scale;
+mod controls;
+#[cfg(all(
+    test,
+    feature = "editor",
+    feature = "calculation",
+    feature = "view",
+    not(any(target_arch = "wasm32", target_os = "android"))
+))]
+mod desktop_test;
+use controls::{Action, Controls, Preferences};
+#[cfg(feature = "editor")]
 mod editor;
+mod export;
 mod icons;
-use icons::{Icon, drop_button};
+use icons::Icon;
+#[cfg(feature = "editor")]
+use icons::drop_button;
+#[cfg(feature = "plugins")]
+mod extensions;
 mod inbox;
+mod modules;
 mod navigation;
 mod plots;
 mod source;
 mod units;
-mod widgets;
+#[cfg(feature = "view")]
 mod view;
-pub use view::{ExportView, ImportView};
+mod widgets;
+mod xyz_energy;
+pub type ImportView = Box<dyn FnMut() -> Result<Option<(String, String)>, String>>;
+pub type ExportView = Box<dyn FnMut(&str) -> Result<(), String>>;
 
 use std::path::PathBuf;
 
@@ -26,7 +48,17 @@ use eframe::egui::{
 };
 use eframe::egui_wgpu::{self, WgpuConfiguration, WgpuSetup};
 use glam::Vec3;
-use molviz_app::{AtomStyle, Coloring, Labels, Viewer};
+#[cfg(feature = "view")]
+use molviz_app::AtomStyle;
+#[cfg(any(
+    feature = "view",
+    all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    )
+))]
+use molviz_app::Coloring;
+use molviz_app::{Labels, Viewer, modules::Builtin};
 use molviz_core::{Element, FrameSetKind, Section, SeriesAxis, SourceSpan};
 use molviz_render::{OrbitCamera, SceneRenderer};
 
@@ -67,8 +99,10 @@ pub type BrowserConnect = Box<dyn FnMut(&str, &str, &str, &str)>;
 #[cfg(target_arch = "wasm32")]
 pub type DownloadSettings = Box<dyn FnMut(&str)>;
 
-/// The platform's XYZ file dialog or download. Receives the complete draft as text.
-pub type SaveXyz = Box<dyn FnMut(&str)>;
+/// The platform's file dialog or download. Receives the suggested filename and text.
+pub type SaveFile = Box<dyn FnMut(&str, &str)>;
+/// Empty ID for installation. A reader receives only the explicitly picked file.
+pub type PickExtension = Box<dyn FnMut(&str, &str)>;
 
 /// What the platform shell provides.
 #[derive(Default)]
@@ -78,10 +112,14 @@ pub struct Startup {
     /// Shows a file picker, on platforms that have one. What is picked arrives in `inbox`, at
     /// once or later.
     pub pick_file: Option<Box<dyn FnMut()>>,
-    pub save_xyz: Option<SaveXyz>,
+    pub save_file: Option<SaveFile>,
+    pub pick_extension: Option<PickExtension>,
     pub import_view: Option<ImportView>,
     pub export_view: Option<ExportView>,
-    #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     pub output_folder: Option<Box<dyn FnMut() -> Option<PathBuf>>>,
     pub pick_cube: Option<Box<dyn FnMut(u32)>>,
     /// Shows a folder picker, for a project; what is picked arrives in `inbox`.
@@ -143,12 +181,23 @@ struct Player {
 
 pub struct MolvizApp {
     viewer: Viewer,
+    #[cfg(feature = "editor")]
     editor: Option<editor::EditorPane>,
     navigation: navigation::Navigation,
+    #[cfg(feature = "view")]
     view_panel: view::ViewPanel,
-    #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     calculation: calculation::CalculationPanel,
-    save_xyz: Option<SaveXyz>,
+    save_file: Option<SaveFile>,
+    #[cfg(feature = "plugins")]
+    extensions: extensions::Extensions,
+    export: Option<export::ExportPanel>,
+    xyz_energy: Option<xyz_energy::EnergyDialog>,
+    controls: Controls,
+    preferences: Option<Preferences>,
     renderer: SceneRenderer,
     #[cfg(not(target_arch = "wasm32"))]
     github_icon: egui::TextureHandle,
@@ -264,13 +313,24 @@ impl MolvizApp {
             .filter(|r| RATES.contains(r))
             .unwrap_or(DEFAULT_RATE);
         let mut app = Self {
+            controls: Controls::load(&viewer),
+            preferences: None,
             viewer,
+            #[cfg(feature = "editor")]
             editor: None,
             navigation: navigation::Navigation::default(),
+            #[cfg(feature = "view")]
             view_panel: view::ViewPanel::from_startup(startup.import_view, startup.export_view),
-            #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             calculation: calculation::CalculationPanel::new(startup.output_folder),
-            save_xyz: startup.save_xyz,
+            save_file: startup.save_file,
+            #[cfg(feature = "plugins")]
+            extensions: extensions::Extensions::new(startup.pick_extension),
+            export: None,
+            xyz_energy: None,
             renderer: SceneRenderer::new(&render_state.adapter, &render_state.device),
             #[cfg(not(target_arch = "wasm32"))]
             github_icon: {
@@ -334,6 +394,15 @@ impl MolvizApp {
     fn open_incoming(&mut self) {
         for item in self.inbox.take() {
             match item {
+                Incoming::Extension { id, data } => {
+                    #[cfg(feature = "plugins")]
+                    self.on_extension_file(&id, data);
+                    #[cfg(not(feature = "plugins"))]
+                    {
+                        let _ = (id, data);
+                        self.viewer.error = Some("This build has no WebAssembly support".into());
+                    }
+                }
                 Incoming::Cube {
                     generation,
                     name,
@@ -384,11 +453,14 @@ impl MolvizApp {
     }
 
     fn reset_document_ui(&mut self) {
+        self.export = None;
+        self.xyz_energy = None;
         self.drawer = false;
         self.spectrum = false;
         self.uv_spectrum = false;
         self.plot_window = false;
         self.atom_types = false;
+        #[cfg(feature = "view")]
         self.view_panel.new_document();
         self.document_generation = self.document_generation.wrapping_add(1);
         self.player.playing = false;
@@ -417,32 +489,54 @@ impl MolvizApp {
     fn open_menu(&mut self, ui: &mut egui::Ui) {
         if let Some(pick) = self.pick_file.as_mut()
             && ui
-                .add(Icon::File.button("File…"))
-                .on_hover_text("A file, or a zip or tar archive as a project")
+                .add(Icon::File.button("Open file…"))
+                .on_hover_text(self.controls.hint(Action::Open, "Open a file or archive"))
                 .clicked()
         {
             ui.close();
             pick();
         }
+        #[cfg(feature = "plugins")]
+        self.extension_readers(ui);
         if let Some(pick) = self.pick_folder.as_mut()
             && ui
-                .add(Icon::Folder.button("Folder…"))
-                .on_hover_text("A folder as a project")
+                .add(Icon::Folder.button("Open folder…"))
+                .on_hover_text(
+                    self.controls
+                        .hint(Action::Folder, "Open a folder as a project"),
+                )
                 .clicked()
         {
             ui.close();
             pick();
         }
         if ui
-            .add(Icon::Link.button("Link…"))
-            .on_hover_text("A Nextcloud public link or a WebDAV folder")
+            .add(Icon::Link.button("Open link…"))
+            .on_hover_text(
+                self.controls
+                    .hint(Action::Link, "Open a Nextcloud link or WebDAV folder"),
+            )
             .clicked()
         {
             ui.close();
             self.link_form = Some(LinkForm::default());
         }
-        if ui.add(Icon::Build.button("New structure")).clicked() {
+        #[cfg(feature = "editor")]
+        if self.viewer.module_enabled(Builtin::Editor)
+            && ui
+                .add(Icon::Build.button("New structure"))
+                .on_hover_text(self.controls.hint(Action::New, "New structure"))
+                .clicked()
+        {
             self.start_editor(true);
+            ui.close();
+        }
+        if ui
+            .add_enabled(self.viewer.num_atoms() > 0, Icon::Save.button("Export…"))
+            .on_hover_text(self.controls.hint(Action::Export, "Export structure"))
+            .clicked()
+        {
+            self.open_export();
             ui.close();
         }
         ui.separator();
@@ -600,15 +694,28 @@ impl MolvizApp {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, sections: SectionsAccess) {
         use egui::containers::menu::MenuButton;
-        let reserve = if cfg!(target_arch = "wasm32") && !self.touch { 42. } else { 0. };
+        let reserve = if cfg!(target_arch = "wasm32") && !self.touch {
+            42.
+        } else {
+            0.
+        };
         let available = ui.available_width() - reserve;
         let back_label = available >= 635.;
-        let back_width = if !self.navigation.can_go_back() { 0. } else if back_label { 72. } else { 38. };
+        let back_width = if !self.navigation.can_go_back() {
+            0.
+        } else if back_label {
+            72.
+        } else {
+            38.
+        };
         let width = available - back_width;
-        let labels = width >= 545.;
-        let small = width < 360.;
+        let labels = width >= 604.;
+        let small = width < 400.;
         let summary = self.viewer.name().map(|name| {
-            format!("{name}  ·  {} atoms  ·  {} bonds", self.viewer.num_atoms(), self.viewer.num_bonds())
+            let (n, b) = (self.viewer.num_atoms(), self.viewer.num_bonds());
+            let atoms = if n == 1 { "atom" } else { "atoms" };
+            let bonds = if b == 1 { "bond" } else { "bonds" };
+            format!("{name}  ·  {n} {atoms}  ·  {b} {bonds}")
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = if self.touch { 36. } else { 29. };
@@ -617,63 +724,140 @@ impl MolvizApp {
             self.navigation.back_button(ui, back_label);
             match sections {
                 SectionsAccess::PanelToggle => {
-                    if ui.add(Icon::Panel.tab("", self.side_panel))
-                        .accessible_name("Panel").on_hover_text("Sections, files and results").clicked() {
+                    if ui
+                        .add(Icon::Panel.tab("", self.side_panel))
+                        .accessible_name("Panel")
+                        .on_hover_text("Sections, files and results")
+                        .clicked()
+                    {
                         self.side_panel = !self.side_panel;
                     }
                 }
                 SectionsAccess::Drawer => {
-                    let panel = if self.has_result_panel() && width >= 380. { "xTB" } else { "" };
-                    if ui.add(Icon::Panel.button(panel)).accessible_name("Panel")
-                        .on_hover_text("Sections, files and results").clicked() {
+                    let panel = if width >= 380. { "Panel" } else { "" };
+                    if ui
+                        .add(Icon::Panel.button(panel))
+                        .accessible_name("Panel")
+                        .on_hover_text("Sections, files and results")
+                        .clicked()
+                    {
                         self.drawer = true;
                     }
                 }
                 SectionsAccess::None => {}
             }
-            let open = if small { Icon::Folder.button("") } else { Icon::Folder.menu("Open") };
-            MenuButton::from_button(open).ui(ui, |ui| self.open_menu(ui)).0
-                .accessible_name("Open").on_hover_text("Open or create a structure");
-            if width >= 690. {
-                let mut style = self.viewer.style();
-                egui::ComboBox::from_id_salt("style").width(124.)
-                    .selected_text(style.label()).show_ui(ui, |ui| {
-                        for option in AtomStyle::ALL {
-                            ui.selectable_value(&mut style, option, option.label());
-                        }
-                    });
-                self.viewer.set_style(style);
+            let open = if small {
+                Icon::Folder.button("")
+            } else {
+                Icon::Folder.menu("File")
+            };
+            MenuButton::from_button(open)
+                .ui(ui, |ui| self.open_menu(ui))
+                .0
+                .accessible_name("File")
+                .on_hover_text("Open, create or export a structure");
+            if self.viewer.has_source() {
+                let (icon, label) = if self.source.visible {
+                    (Icon::OpenViewer, "Molecule")
+                } else {
+                    (Icon::Source, "Source")
+                };
+                if ui
+                    .add(icon.button(if labels { label } else { "" }))
+                    .accessible_name(label)
+                    .on_hover_text(self.controls.hint(Action::Source, label))
+                    .clicked()
+                {
+                    self.toggle_source();
+                }
             }
-            let view = Icon::View.tab(if width >= 300. { "View" } else { "" }, self.view_panel.open && !self.source.visible);
-            if ui.add(view).accessible_name("View").on_hover_text("Style, colors, camera and saved views").clicked() {
-                self.view_panel.open = !self.view_panel.open || self.source.visible;
-                self.source.visible = false;
+            #[cfg(feature = "view")]
+            if self.viewer.module_enabled(Builtin::View) {
+                self.view_panel.toolbar_selector = width >= 745.;
+                if self.view_panel.toolbar_selector {
+                    self.view_panel.selector(ui, &mut self.viewer, None, 132.);
+                }
+                let view = Icon::View.tab(
+                    if width >= 375. { "View" } else { "" },
+                    self.view_panel.open && !self.source.visible,
+                );
+                if ui
+                    .add(view)
+                    .accessible_name("View")
+                    .on_hover_text(
+                        self.controls
+                            .hint(Action::View, "Style, colors, camera and saved views"),
+                    )
+                    .clicked()
+                {
+                    self.view_panel.open = !self.view_panel.open || self.source.visible;
+                    self.source.visible = false;
+                }
             }
-            if Icon::Fit.action(ui, "Fit to window (Space)").clicked() {
+            if Icon::Fit
+                .action(ui, &self.controls.hint(Action::Fit, "Fit to window"))
+                .clicked()
+            {
                 self.viewer.reset_view();
             }
             if width >= 420. {
                 ui.separator();
             }
-            let edit = Icon::Edit.button(if labels { "Edit" } else { "" });
-            if ui.add_enabled(self.viewer.num_atoms() > 0, edit)
-                .accessible_name("Edit").on_hover_text("Edit structure").clicked() {
+            #[cfg(feature = "editor")]
+            if self.viewer.module_enabled(Builtin::Editor)
+                && ui
+                    .add_enabled(
+                        self.viewer.num_atoms() > 0,
+                        Icon::Edit.button(if labels { "Edit" } else { "" }),
+                    )
+                    .accessible_name("Edit")
+                    .on_hover_text(self.controls.hint(Action::Edit, "Edit structure"))
+                    .clicked()
+            {
                 self.start_editor(false);
             }
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-            self.calculate_button(ui, labels);
-            let tools = if labels { Icon::Tools.menu("Tools") } else { Icon::Tools.button("") };
-            MenuButton::from_button(tools).ui(ui, |ui| self.tools_menu(ui)).0
-                .accessible_name("Tools").on_hover_text("Measurements, spectra and source");
-            if width >= 810. && let Some(summary) = &summary {
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
+            if self.viewer.module_enabled(Builtin::Calculation) {
+                self.calculate_button(ui, labels);
+            }
+            let tools = if labels {
+                Icon::Tools.menu("Tools")
+            } else {
+                Icon::Tools.button("")
+            };
+            MenuButton::from_button(tools)
+                .ui(ui, |ui| self.tools_menu(ui))
+                .0
+                .accessible_name("Tools")
+                .on_hover_text("Measurements, bonds and spectra");
+            if Icon::Settings
+                .action(ui, &self.controls.hint(Action::Settings, "Settings"))
+                .clicked()
+            {
+                self.open_preferences();
+            }
+            if width >= 970.
+                && let Some(summary) = &summary
+            {
                 ui.add_space(5.);
-                let size = [(ui.available_width()-reserve).max(0.), ui.spacing().interact_size.y];
-                ui.add_sized(size, egui::Label::new(egui::RichText::new(summary).weak()).truncate())
-                    .on_hover_text(summary);
+                let size = [
+                    (ui.available_width() - reserve).max(0.),
+                    ui.spacing().interact_size.y,
+                ];
+                ui.add_sized(
+                    size,
+                    egui::Label::new(egui::RichText::new(summary).weak()).truncate(),
+                )
+                .on_hover_text(summary);
             }
         });
         ui.vertical_centered(|ui| {
-            if width < 810. && let Some(summary) = &summary {
+            if width < 970.
+                && let Some(summary) = &summary
+            {
                 ui.add(egui::Label::new(egui::RichText::new(summary).small().weak()).truncate());
             }
             if let Some(busy) = &self.busy {
@@ -697,41 +881,44 @@ impl MolvizApp {
     }
 
     fn tools_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.add_enabled(self.viewer.num_atoms() > 0, Icon::Edit.button("Edit structure…")).clicked() {
-            self.start_editor(false);
-            ui.close();
-        }
-        if self.viewer.has_source() && ui.add(Icon::Source.tab("Source", self.source.visible)).clicked() {
-            self.toggle_source();
-            ui.close();
-        }
-        ui.separator();
-        if ui
-            .button("Rebond")
-            .on_hover_text("Find the bonds again from covalent radii, for the geometry shown")
-            .clicked()
-        {
-            self.viewer.rebond();
-            ui.close();
-        }
-        let mut auto = self.viewer.auto_rebond();
-        if ui
-            .checkbox(&mut auto, "Rebond every frame")
-            .on_hover_text("For scans and trajectories in which bonds form and break")
-            .changed()
-        {
-            self.viewer.set_auto_rebond(auto);
-        }
-        ui.separator();
-        if ui
-            .checkbox(&mut self.spectrum, (Icon::Vibrations.shape(17.),"Vibrational spectra"))
-            .on_hover_text("Of the set of frequencies looked at")
-            .changed()
-        {
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-            if self.spectrum && self.viewer.has_calculation_view(molviz_app::calculation::ResultView::Frequencies) {
-                self.show_calculation_view(molviz_app::calculation::ResultView::Frequencies);
+        #[cfg(feature = "plugins")]
+        self.extension_tools(ui);
+        if self.viewer.has_explicit_bonds() {
+            ui.weak("Using stored connectivity");
+        } else {
+            if ui
+                .button("Rebond")
+                .on_hover_text(self.controls.hint(
+                    Action::Rebond,
+                    "Find bonds using covalent radii for this geometry",
+                ))
+                .clicked()
+            {
+                self.viewer.rebond();
+                ui.close();
             }
+            let mut auto = self.viewer.auto_rebond();
+            if ui
+                .checkbox(&mut auto, "Rebond every frame")
+                .on_hover_text("For scans and trajectories in which bonds form and break")
+                .changed()
+            {
+                self.viewer.set_auto_rebond(auto);
+            }
+        }
+        ui.separator();
+        if ui
+            .checkbox(
+                &mut self.spectrum,
+                (Icon::Vibrations.shape(17.), "Vibrational spectra"),
+            )
+            .on_hover_text(self.controls.hint(
+                Action::Frequencies,
+                "Show spectra and a table of frequencies",
+            ))
+            .changed()
+        {
+            self.select_frequencies();
             ui.close();
         }
         if self.viewer.excitations().is_some()
@@ -840,26 +1027,68 @@ impl MolvizApp {
         let mut open = true;
         let mut picked = None;
         let old_axis = self.ir_axis;
-        let current = self.viewer.mode();
-        let modes = self.viewer.vibrations().map(|v| v.modes.clone());
-        let (axis, band_width, kind) = (&mut self.ir_axis, &mut self.ir_width, &mut self.vibrational_kind);
-        self.auxiliary[1].show(&context, "vibrational spectra", "Vibrational spectra", &mut open, self.touch, |ui| match &modes {
+        let current = self.viewer.selected_frequency();
+        let modes = self.viewer.vibrations().map(|v| v.modes.as_slice());
+        let mut section = self.viewer.section();
+        let labels = section_labels(self.viewer.sections());
+        let choices: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| matches!(self.viewer.sections()[*i], Section::Vibrations(_)))
+            .collect();
+        let (axis, band_width, kind) = (
+            &mut self.ir_axis,
+            &mut self.ir_width,
+            &mut self.vibrational_kind,
+        );
+        self.auxiliary[1].show(&context, "vibrational spectra", "Vibrational spectra", &mut open, self.touch, |ui| {
+            if choices.len() > 1 || (modes.is_none() && !choices.is_empty()) {
+                egui::ComboBox::from_id_salt("frequency set")
+                    .selected_text(section.filter(|_| modes.is_some()).map_or("Select frequencies", |i| labels[i].as_str()))
+                    .show_ui(ui, |ui| {
+                        for &(index, label) in &choices {
+                            ui.selectable_value(&mut section, Some(index), label);
+                        }
+                    });
+            }
+            match modes {
                 Some(modes) => {
                     ui.horizontal_wrapped(|ui| {
                         choice(ui, "vibrational kind", kind, &[VibrationalSpectrum::Ir, VibrationalSpectrum::Raman], |k| k.label());
                         choice(ui, "ir axis", axis, &IrAxis::ALL, |a| a.unit());
-                        ui.add(
-                            egui::Slider::new(band_width, 2.0..=100.0)
-                                .text("band width, cm-1")
-                                .fixed_decimals(0),
-                        );
+                        if kind.has_lines(modes) {
+                            ui.add(
+                                egui::Slider::new(band_width, 2.0..=100.0)
+                                    .text("band width, cm-1")
+                                    .fixed_decimals(0),
+                            );
+                        } else {
+                            ui.weak(match kind {
+                                VibrationalSpectrum::Ir => "No IR intensities · showing frequencies by mode",
+                                VibrationalSpectrum::Raman => "No Raman activities · showing frequencies by mode",
+                            });
+                        }
                     });
                     let axis = *axis;
                     let band_width = *band_width;
                     let kind = *kind;
                     let chosen = plots::plot_and_table(
                         ui,
-                        |ui, size| plots::vibrational_spectrum(ui, modes, kind, current, band_width, axis, size),
+                        |ui, size| {
+                            if kind.has_lines(modes) {
+                                plots::vibrational_spectrum(ui, modes, kind, current, band_width, axis, size)
+                            } else {
+                                let points: Vec<_> = modes.iter().enumerate().map(|(i, m)| {
+                                    let value = if axis == IrAxis::Wavelength && m.frequency <= 0. {
+                                        f64::NAN
+                                    } else {
+                                        axis.convert(m.frequency)
+                                    };
+                                    ((i + 1) as f64, value)
+                                }).collect();
+                                plots::line_plot(ui, &points, current, size, "Mode", axis.label())
+                            }
+                        },
                         |ui| {
                             let headers = ["Mode", axis.unit(), kind.unit()];
                             let decimals = axis.decimals();
@@ -882,14 +1111,21 @@ impl MolvizApp {
                     picked = chosen.0.or(chosen.1);
                 }
                 None => {
-                    ui.label("Choose a set of frequencies among the sections.");
+                    if choices.is_empty() {
+                        ui.label("No frequencies in this structure. Open an ORCA .hess file or a frequency output.");
+                    }
                 }
-            });
+            }
+        });
         self.spectrum = open;
         if self.ir_axis != old_axis {
             self.viewer.set_preference("ir_axis", self.ir_axis.unit());
         }
-        if let Some(mode) = picked {
+        if section != self.viewer.section()
+            && let Some(index) = section
+        {
+            self.choose_section(index);
+        } else if let Some(mode) = picked {
             self.viewer.set_mode(Some(mode));
         }
     }
@@ -1047,36 +1283,38 @@ impl MolvizApp {
 
     /// The tabs there are, and a button to close; returns whether it was clicked.
     fn panel_tabs(&mut self, ui: &mut egui::Ui, close: Icon, hint: &str) -> bool {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        if self.has_result_panel() {
-            return self.calculation_tabs(ui, close, hint);
-        }
         let has_files = self.viewer.project().is_some();
         let has_sections = !self.viewer.sections().is_empty();
         let has_summary = self.viewer.name().is_some();
+        let has_volume = self.viewer.has_volume();
         let current_available = match self.panel_tab {
             PanelTab::Files => has_files,
             PanelTab::Sections => has_sections,
             PanelTab::Summary => has_summary,
-            PanelTab::Volume => !self.viewer.volume_fields().is_empty(),
+            PanelTab::Volume => has_volume,
         };
         if !current_available {
             self.panel_tab = if has_sections { PanelTab::Sections } else if has_files { PanelTab::Files } else { PanelTab::Summary };
         }
         let mut closed = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (tab, label, shown) in [
                 (PanelTab::Files, "Files", has_files),
                 (PanelTab::Sections, "Sections", has_sections),
                 (PanelTab::Summary, "Summary", has_summary),
-                (
-                    PanelTab::Volume,
-                    "Volume",
-                    !self.viewer.volume_fields().is_empty(),
-                ),
+                (PanelTab::Volume, "Volume", has_volume),
             ] {
-                if shown {
-                    ui.selectable_value(&mut self.panel_tab, tab, label);
+                if shown && ui.selectable_label(self.panel_tab == tab, label).clicked() {
+                    if tab == PanelTab::Volume {
+                        if let Err(message) = self.viewer.activate_volume() {
+                            self.viewer.error = Some(message);
+                            continue;
+                        }
+                        self.player.playing = false;
+                        self.source.visible = false;
+                        self.spectrum &= self.viewer.vibrations().is_some();
+                    }
+                    self.panel_tab = tab;
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1088,10 +1326,6 @@ impl MolvizApp {
     }
 
     fn panel_body(&mut self, ui: &mut egui::Ui) -> Picked {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        if self.has_result_panel() {
-            return self.calculation_details(ui);
-        }
         match self.panel_tab {
             PanelTab::Files => self.file_list(ui),
             PanelTab::Sections => self.section_list(ui),
@@ -1287,45 +1521,67 @@ impl MolvizApp {
 
     fn summary_list(&mut self, ui: &mut egui::Ui) -> Picked {
         let mut chosen = None;
-        egui::ScrollArea::vertical().id_salt("summary").auto_shrink([false, false]).show(ui, |ui| {
-            ui.strong(self.viewer.name().unwrap_or("No file"));
-            ui.label(format!("{} atoms · {} frames", self.viewer.num_atoms(), self.viewer.num_frames()));
-            for note in self.viewer.companion_notes() {
-                ui.label(note);
-            }
-            if self.viewer.summary().is_empty() {
-                let mut counts = std::collections::BTreeMap::new();
-                let mut mass = 0_f64;
-                for &element in self.viewer.elements() {
-                    *counts.entry(element.symbol()).or_insert(0_u32) += 1;
-                    mass += f64::from(element.mass());
+        egui::ScrollArea::vertical()
+            .id_salt("summary")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.strong(self.viewer.name().unwrap_or("No file"));
+                ui.label(format!(
+                    "{} atoms · {} frames",
+                    self.viewer.num_atoms(),
+                    self.viewer.num_frames()
+                ));
+                #[cfg(all(
+                    feature = "calculation",
+                    not(any(target_arch = "wasm32", target_os = "android"))
+                ))]
+                self.calculation_summary(ui);
+                for note in self.viewer.companion_notes() {
+                    ui.label(note);
                 }
-                if !counts.is_empty() && !counts.contains_key(Element::UNKNOWN.symbol()) {
-                    ui.label(format!("{mass:.3} u"));
-                }
-                for (symbol, count) in counts {
-                    ui.label(format!("{symbol}  ·  {count}"));
-                }
-                if let Some(energy) = self.viewer.energy() {
-                    ui.label(format!("Frame energy: {energy:.8} Eh"));
-                }
-            } else {
-                ui.weak("Select a value to see its original source.");
-            }
-            for (index, block) in self.viewer.summary().iter().enumerate() {
-                egui::CollapsingHeader::new(&block.title).id_salt(("summary block", index)).default_open(true).show(ui, |ui| {
-                    for entry in &block.entries {
-                        let selected = self.source.selected == Some(entry.source);
-                        let text = format!("{}\n{} {}", entry.label, entry.value, entry.unit);
-                        let button = egui::Button::selectable(selected, text).wrap();
-                        if ui.add_sized([ui.available_width(), 0.0], button)
-                            .on_hover_text(format!("Source lines {}–{}", entry.source.start_line, entry.source.end_line)).clicked() {
-                            chosen = Some(entry.source);
-                        }
+                if self.viewer.summary().is_empty() {
+                    let mut counts = std::collections::BTreeMap::new();
+                    let mut mass = 0_f64;
+                    for &element in self.viewer.elements() {
+                        *counts.entry(element.symbol()).or_insert(0_u32) += 1;
+                        mass += f64::from(element.mass());
                     }
-                });
-            }
-        });
+                    if !counts.is_empty() && !counts.contains_key(Element::UNKNOWN.symbol()) {
+                        ui.label(format!("{mass:.3} u"));
+                    }
+                    for (symbol, count) in counts {
+                        ui.label(format!("{symbol}  ·  {count}"));
+                    }
+                    if let Some(energy) = self.viewer.energy() {
+                        ui.label(format!("Frame energy: {energy:.8} Eh"));
+                    }
+                } else {
+                    ui.weak("Select a value to see its original source.");
+                }
+                for (index, block) in self.viewer.summary().iter().enumerate() {
+                    egui::CollapsingHeader::new(&block.title)
+                        .id_salt(("summary block", index))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for entry in &block.entries {
+                                let selected = self.source.selected == Some(entry.source);
+                                let text =
+                                    format!("{}\n{} {}", entry.label, entry.value, entry.unit);
+                                let button = egui::Button::selectable(selected, text).wrap();
+                                if ui
+                                    .add_sized([ui.available_width(), 0.0], button)
+                                    .on_hover_text(format!(
+                                        "Source lines {}–{}",
+                                        entry.source.start_line, entry.source.end_line
+                                    ))
+                                    .clicked()
+                                {
+                                    chosen = Some(entry.source);
+                                }
+                            }
+                        });
+                }
+            });
         if let Some(span) = chosen {
             self.reveal_source(span);
             Picked::Frames
@@ -1340,7 +1596,7 @@ impl MolvizApp {
             return Picked::Nothing;
         };
         let name = project.name.clone();
-        let datasets = project.datasets.clone();
+        let datasets = &project.datasets;
         #[cfg(not(target_arch = "wasm32"))]
         let export_button = project
             .can_export()
@@ -1375,7 +1631,7 @@ impl MolvizApp {
             .id_salt("files")
             .show(ui, |ui| {
                 let mut folder: Option<&str> = None;
-                for dataset in &datasets {
+                for dataset in datasets {
                     if folder != Some(dataset.folder.as_str()) {
                         folder = Some(dataset.folder.as_str());
                         if !dataset.folder.is_empty() {
@@ -1392,17 +1648,36 @@ impl MolvizApp {
                             if matches!(dataset.format.name(), "dcd" | "xtc" | "lammps-dump") {
                                 ui.weak("Companion candidates");
                             }
-                            for member in &dataset.members {
+                            let numbered = |path: &str| {
+                                path.rsplit_once('.').is_some_and(|(stem, ext)| {
+                                    ext.eq_ignore_ascii_case("hess")
+                                        && stem.rsplit_once('.').is_some_and(|(_, n)| {
+                                            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                                        })
+                                })
+                            };
+                            let count = dataset.members.iter().filter(|p| numbered(p)).count();
+                            let mut entry = |ui: &mut egui::Ui, member: &String| {
                                 let short = member.rsplit('/').next().unwrap_or(member);
                                 let open = current.as_deref() == Some(member.as_str());
-                                if dataset.format.name() == "orca" && short.to_ascii_lowercase().ends_with(".hess") {
-                                    ui.small(format!("{short} (Hessian)")).on_hover_text("Geometry and modes are read from the ORCA output.");
-                                    continue;
-                                }
-                                let text = egui::RichText::new(short).small();
-                                if ui.selectable_label(open, text).clicked() {
+                                if ui.selectable_label(open, short).clicked() {
                                     chosen = Some(member.clone());
                                 }
+                            };
+                            for member in &dataset.members {
+                                if count < 5 || !numbered(member) {
+                                    entry(ui, member);
+                                }
+                            }
+                            if count >= 5 {
+                                egui::CollapsingHeader::new(format!("Hessians by step ({count})"))
+                                    .default_open(current.as_deref().is_some_and(numbered))
+                                    .show(ui, |ui| {
+                                        for member in dataset.members.iter().filter(|p| numbered(p))
+                                        {
+                                            entry(ui, member);
+                                        }
+                                    });
                             }
                         });
                     }
@@ -1486,17 +1761,100 @@ impl MolvizApp {
     }
 
     /// The sections and, for a set of modes, the modes; returns what was picked.
+    fn structure_list(&mut self, ui: &mut egui::Ui, format: &str) -> Picked {
+        let count = self.viewer.num_frames();
+        let active = self.viewer.frame();
+        let mut picked = Picked::Nothing;
+        if format == "XYZ" {
+            self.energy_pattern_button(ui);
+        }
+        egui::CollapsingHeader::new(format!("Multiple {format} · {count}"))
+            .id_salt(("structure list", self.document_generation))
+            .default_open(true)
+            .show(ui, |ui| {
+                let key = ui
+                    .scope_id()
+                    .with(("visible records", self.document_generation));
+                let mut scroll = egui::ScrollArea::vertical()
+                    .id_salt(("records", self.document_generation))
+                    .auto_shrink([false, false]);
+                let height = ui.spacing().interact_size.y;
+                let row = height + ui.spacing().item_spacing.y;
+                let previous = ui.data(|d| d.get_temp::<(usize, std::ops::Range<usize>)>(key));
+                if previous
+                    .is_none_or(|(last, visible)| active != last && !visible.contains(&active))
+                {
+                    scroll = scroll.vertical_scroll_offset(
+                        (row * active as f32 - ui.available_height() * 0.4).max(0.),
+                    );
+                }
+                scroll.show_rows(ui, height, count, |ui, range| {
+                    ui.data_mut(|d| d.insert_temp(key, (active, range.clone())));
+                    for i in range {
+                        let Some((line, comment)) = self.viewer.record_info(i) else {
+                            continue;
+                        };
+                        let mut text = format!("{} · line {line}", i + 1);
+                        let comment = comment.trim();
+                        if !comment.is_empty() {
+                            text.push_str(" · ");
+                            text.extend(comment.chars().take(512));
+                        }
+                        let button = egui::Button::selectable(active == i, &text).truncate();
+                        if ui
+                            .add_sized([ui.available_width(), height], button)
+                            .on_hover_text(text)
+                            .clicked()
+                        {
+                            self.player.playing = false;
+                            self.viewer.set_frame(i);
+                            picked = Picked::Frames;
+                        }
+                    }
+                });
+            });
+        picked
+    }
+
     fn section_list(&mut self, ui: &mut egui::Ui) -> Picked {
+        if let Some(format) = self.viewer.record_format()
+            && self.viewer.num_frames() > 1
+            && matches!(self.viewer.sections(), [Section::Frames(_)])
+        {
+            return self.structure_list(ui, format);
+        }
         let mut picked = Picked::Nothing;
         let labels = section_labels(self.viewer.sections());
         let current = self.viewer.section();
         let mut chosen = None;
+        // Keep room for modes only while a frequency section is active. When
+        // selecting a set from the spectra window, reveal it once, then let
+        // the user scroll freely through long optimization runs.
+        let height = ui.available_height();
+        let with_details = self.viewer.vibrations().is_some()
+            || self
+                .viewer
+                .frames_in_view()
+                .is_some_and(|s| s.kind == FrameSetKind::Optimization);
+        let key = ui
+            .scope_id()
+            .with(("last section", self.document_generation));
+        let reveal = ui.data_mut(|data| {
+            let previous = data.get_temp::<Option<usize>>(key);
+            data.insert_temp(key, current);
+            previous != Some(current)
+        });
         egui::ScrollArea::vertical()
             .id_salt("sections")
-            .max_height(ui.available_height() * 0.4)
+            .max_height(if with_details { height * 0.4 } else { height })
             .show(ui, |ui| {
                 for (index, label) in labels.iter().enumerate() {
-                    if ui.selectable_label(current == Some(index), label).clicked() {
+                    let active = current == Some(index);
+                    let row = ui.selectable_label(active, label);
+                    if reveal && active {
+                        row.scroll_to_me(None);
+                    }
+                    if row.clicked() {
                         chosen = Some(index);
                     }
                 }
@@ -1511,28 +1869,105 @@ impl MolvizApp {
         }
 
         let Some(vibrations) = self.viewer.vibrations() else {
+            if let Some(set) = self.viewer.frames_in_view()
+                && set.kind == FrameSetKind::Optimization
+            {
+                ui.separator();
+                ui.strong("Optimization steps");
+                let mut target = None;
+                let row_height = ui.spacing().interact_size.y;
+                egui::ScrollArea::vertical()
+                    .id_salt(("steps", current))
+                    .show_rows(ui, row_height, set.frames.len(), |ui, rows| {
+                        for i in rows {
+                            let frame = set.frames[i];
+                            let mut label = (i + 1).to_string();
+                            if let Some(e) = self
+                                .viewer
+                                .energies()
+                                .and_then(|v| v.get(frame))
+                                .filter(|e| e.is_finite())
+                            {
+                                label.push_str(&format!(" · {e:.8} Eh"));
+                            }
+                            let button =
+                                egui::Button::selectable(self.viewer.frame() == frame, label)
+                                    .truncate();
+                            if ui
+                                .add_sized([ui.available_width(), row_height], button)
+                                .clicked()
+                            {
+                                target = Some(frame);
+                            }
+                        }
+                    });
+                if let Some(frame) = target {
+                    self.viewer.set_frame(frame);
+                    self.player.playing = false;
+                    self.source.visible = false;
+                    return Picked::Frames;
+                }
+            }
             return picked;
         };
-        let modes: Vec<String> = vibrations.modes.iter().map(mode_label).collect();
+        let modes = &vibrations.modes;
         ui.separator();
-        ui.strong("Modes");
-        let mut mode = self.viewer.mode();
+        let vectors = modes.iter().any(|mode| !mode.displacements.is_empty());
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Modes");
+            if ui.small_button("Spectra…").clicked() {
+                self.spectrum = true;
+            }
+        });
+        if !vectors {
+            ui.weak("Frequencies only. Open the matching .hess for displacement vectors.");
+        }
+        let mut mode = self.viewer.selected_frequency();
+        let key = ui.scope_id().with(("last mode", self.document_generation));
+        let follow = ui.data_mut(|data| {
+            let previous = data.get_temp::<(Option<usize>, Option<usize>)>(key);
+            data.insert_temp(key, (current, mode));
+            previous != Some((current, mode))
+        });
         egui::ScrollArea::vertical()
             .id_salt("modes")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let width = ui.available_width();
                 let height = ui.spacing().interact_size.y;
-                if ui.add_sized([width, height], egui::Button::selectable(mode.is_none(), "No vibration")).clicked() {
+                let clear = if vectors {
+                    "No vibration"
+                } else {
+                    "Clear frequency"
+                };
+                let button = ui.add_sized(
+                    [width, height],
+                    egui::Button::selectable(mode.is_none(), clear),
+                );
+                if follow && mode.is_none() {
+                    button.scroll_to_me(None);
+                }
+                if button.clicked() {
                     mode = None;
                 }
-                for (index, label) in modes.iter().enumerate() {
-                    if ui.add_sized([width, height], egui::Button::selectable(mode == Some(index), label)).clicked() {
+                for (index, entry) in modes.iter().enumerate() {
+                    let label = mode_label(entry);
+                    let row = ui.add_sized(
+                        [width, height],
+                        egui::Button::selectable(mode == Some(index), label),
+                    );
+                    if follow && mode == Some(index) {
+                        row.scroll_to_me(None);
+                    }
+                    if row.clicked() {
                         mode = Some(index);
+                    }
+                    if entry.displacements.is_empty() {
+                        row.on_hover_text("Displacements were not printed for this frequency.");
                     }
                 }
             });
-        if mode != self.viewer.mode() {
+        if mode != self.viewer.selected_frequency() {
             self.viewer.set_mode(mode);
             picked = Picked::Mode;
         }
@@ -1542,13 +1977,62 @@ impl MolvizApp {
     fn choose_section(&mut self, index: usize) {
         self.viewer.set_section(index);
         self.player.playing = false;
+        self.source.visible = false;
+        self.spectrum &= self.viewer.vibrations().is_some();
+        self.plot_window &= self
+            .viewer
+            .frames_in_view()
+            .is_some_and(|s| s.frames.len() > 1);
     }
 
     /// What goes with the section looked at: the plot and the player for frames, the settings of
     /// the animation for modes.
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
-        if self.viewer.vibrations().is_some() {
-            self.animation_settings(ui);
+        if let Some(v) = self.viewer.vibrations() {
+            let vectors = v.modes.iter().any(|m| !m.displacements.is_empty());
+            if let Some(i) = self.viewer.selected_frequency() {
+                let movable = !v.modes[i].displacements.is_empty();
+                let note = if movable { "" } else { "  ·  Frequency only" };
+                let label = format!("Mode {}  ·  {}{note}", i + 1, mode_label(&v.modes[i]));
+                centered(ui, "active mode", |ui| {
+                    if movable {
+                        let held = self.viewer.paused_phase().is_some();
+                        let caption = if held { "Resume" } else { "Pause" };
+                        let tip = if held {
+                            "Resume from this phase"
+                        } else {
+                            "Freeze this geometry for export or editing"
+                        };
+                        if ui
+                            .button(caption)
+                            .on_hover_text(self.controls.hint(Action::Play, tip))
+                            .clicked()
+                        {
+                            self.player.playing = false;
+                            self.viewer.toggle_vibration_pause(ui.input(|i| i.time));
+                        }
+                    }
+                    ui.strong(label);
+                });
+                if let Some(mut phase) = self.viewer.paused_phase() {
+                    centered(ui, "held phase", |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut phase, 0.0..=360.0)
+                                    .text("Phase")
+                                    .suffix("°")
+                                    .max_decimals(1),
+                            )
+                            .changed()
+                        {
+                            self.viewer.hold_phase(phase);
+                        }
+                    });
+                }
+            }
+            if vectors {
+                self.animation_settings(ui);
+            }
         }
         if self
             .viewer
@@ -1656,7 +2140,7 @@ impl MolvizApp {
         let count = frames.len();
         centered(ui, "player", |ui| {
             if play_button(ui, self.player.playing)
-                .on_hover_text("Play the frames")
+                .on_hover_text(self.controls.hint(Action::Play, "Play or pause frames"))
                 .clicked()
             {
                 self.player.playing = !self.player.playing;
@@ -1700,10 +2184,14 @@ impl MolvizApp {
 
     fn viewport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        if let Some(editor) = &mut self.editor {
-            editor.input(ui, &response, rect);
-        } else {
-            self.handle_input(ui, &response, rect);
+        if !self.input_blocked() {
+            #[cfg(feature = "editor")]
+            if let Some(editor) = &mut self.editor {
+                editor.input(ui, &response, rect, &self.controls);
+            }
+            if !self.editing() {
+                self.handle_input(ui, &response, rect);
+            }
         }
 
         let Some(render_state) = frame.wgpu_render_state() else {
@@ -1717,16 +2205,20 @@ impl MolvizApp {
         let (device, queue) = (&render_state.device, &render_state.queue);
         let aspect = size.0 as f32 / size.1 as f32;
         let time = ui.input(|input| input.time);
-        let (camera, options) = if let Some(editor) = &mut self.editor {
+        #[cfg(feature = "editor")]
+        let draft = self.editor.as_mut().map(|editor| {
             editor.model.sync(&mut self.renderer, device, queue, aspect);
             (&editor.model.camera, editor.model.display().render_options(time, background(ui)))
-        } else {
+        });
+        #[cfg(not(feature = "editor"))]
+        let draft = None;
+        let (camera, options) = draft.unwrap_or_else(|| {
             self.viewer.sync(&mut self.renderer, device, queue, aspect);
             (&self.viewer.camera, self.viewer.render_options(time, background(ui)))
-        };
+        });
         self.renderer
             .render(device, queue, camera, size, &options);
-        if self.editor.is_none() && self.viewer.is_animating() {
+        if !self.editing() && self.viewer.is_animating() {
             ui.ctx().request_repaint();
         }
 
@@ -1734,10 +2226,11 @@ impl MolvizApp {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter().image(id, rect, uv, Color32::WHITE);
         }
+        #[cfg(feature = "editor")]
         if let Some(editor) = &self.editor {
             let display = editor.model.display();
             if display.appearance().axes {
-                view::draw_axes(ui, rect, &display.camera, options.background);
+                axes::draw_axes(ui, rect, &display.camera, options.background);
             }
             self.draw_labels(ui, rect, time, options.background);
             editor.highlight(ui, rect);
@@ -1752,7 +2245,7 @@ impl MolvizApp {
         let placed = self.draw_labels(ui, rect, time, options.background);
         self.draw_measurement_values(ui, rect, time, options.background, placed);
         if self.viewer.appearance().axes {
-            view::draw_axes(ui, rect, &self.viewer.camera, options.background);
+            axes::draw_axes(ui, rect, &self.viewer.camera, options.background);
         }
         self.selection_bar(ui, rect);
     }
@@ -1821,14 +2314,17 @@ impl MolvizApp {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(label).monospace());
                         if measures {
-                            keep = ui
-                                .button("Keep")
-                                .on_hover_text("Leave this on screen; it follows the frames")
-                                .clicked();
+                            keep =
+                                ui.button("Keep")
+                                    .on_hover_text(self.controls.hint(
+                                        Action::Measure,
+                                        "Keep this measurement across frames",
+                                    ))
+                                    .clicked();
                         }
                         clear = ui
                             .add(Icon::Close.button(""))
-                            .on_hover_text("Clear the selection")
+                            .on_hover_text(self.controls.hint(Action::Clear, "Clear the selection"))
                             .clicked();
                     });
                 });
@@ -1977,7 +2473,10 @@ impl MolvizApp {
 
     /// Labels of the atoms in sight; returns where they went.
     fn draw_labels(&self, ui: &egui::Ui, rect: Rect, time: f64, _background: [u8; 3]) -> Vec<Rect> {
+        #[cfg(feature = "editor")]
         let viewer = self.editor.as_ref().map_or(&self.viewer, |e| e.model.display());
+        #[cfg(not(feature = "editor"))]
+        let viewer = &self.viewer;
         let labels = viewer.labels;
         let elements = viewer.elements();
         if labels == Labels::None || elements.len() > MAX_LABELS {
@@ -2149,14 +2648,17 @@ impl MolvizApp {
     }
 
     fn handle_input(&mut self, ui: &egui::Ui, response: &egui::Response, rect: Rect) {
-        navigate(ui, response, rect, &mut self.viewer.camera, true);
-        let free_keys = ui.memory(|memory| memory.focused().is_none());
-        let space = free_keys && ui.input(|input| input.key_pressed(egui::Key::Space));
-        if response.double_clicked() || space {
+        let wheel = self
+            .controls
+            .navigate(ui, response, rect, &mut self.viewer.camera, true);
+        if self.controls.double_click_fits && response.double_clicked()
+            || controls::free_keys(ui) && self.controls.pressed(ui, Action::Fit)
+        {
             self.viewer.reset_view();
         }
         // A click selects the atom under it, or clears the selection off the molecule.
-        if response.clicked()
+        if self.controls.click_selects
+            && response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
         {
             let (origin, direction) = pointer_ray(&self.viewer.camera, rect, pointer);
@@ -2165,10 +2667,30 @@ impl MolvizApp {
                 None => self.viewer.clear_selection(),
             }
         }
-        if !self.touch && move_by_keys(ui, &mut self.viewer.camera, rect.height()) {
+        if self.controls.hover_atoms
+            && !self.touch
+            && response.hovered()
+            && !response.dragged()
+            && let Some(pointer) = response.hover_pos()
+        {
+            let (origin, direction) = pointer_ray(&self.viewer.camera, rect, pointer);
+            let t = ui.input(|i| i.time);
+            if let Some(index) = self.viewer.pick_at(t, origin, direction) {
+                let element = self.viewer.elements()[index].symbol();
+                let [x, y, z] = self.viewer.displayed_positions(t)[index].to_array();
+                response.clone().on_hover_text_at_pointer(format!(
+                    "{element} {}\n{x:.4}  {y:.4}  {z:.4} Å",
+                    index + 1
+                ));
+            }
+        }
+        if self
+            .controls
+            .move_camera(ui, &mut self.viewer.camera, rect.height())
+        {
             ui.ctx().request_repaint();
         }
-        let steps = arrow_steps(ui);
+        let steps = wheel + self.controls.steps(ui);
         if steps != 0 {
             self.step(steps);
         }
@@ -2182,7 +2704,7 @@ impl MolvizApp {
             if last < 0 {
                 return;
             }
-            let next = match self.viewer.mode() {
+            let next = match self.viewer.selected_frequency() {
                 Some(mode) => (mode as i32 + steps).clamp(0, last),
                 None if steps > 0 => steps - 1,
                 None => return,
@@ -2295,6 +2817,9 @@ fn unhidden_atoms(
         .iter()
         .zip(radii)
         .map(|(&p, &r)| {
+            if r <= 0. {
+                return None;
+            }
             let center = screen_point_unclipped(camera, p, rect)?;
             let edge = screen_point_unclipped(camera, p + right * r, rect)?;
             Some((center, (edge - center).length()))
@@ -2310,6 +2835,9 @@ fn unhidden_atoms(
     }
     (0..positions.len())
         .map(|i| {
+            if radii[i] <= 0. {
+                return false;
+            }
             let Some((center, _)) = discs[i] else {
                 return true;
             };
@@ -2375,67 +2903,6 @@ fn screen_point_unclipped(camera: &OrbitCamera, point: Vec3, rect: Rect) -> Opti
     })
 }
 
-/// Shift and arrows rotate, Ctrl and arrows move, + and − zoom, while the keys are held. Not while
-/// a widget has the focus: then the arrows are its own. Returns whether the camera moved.
-fn move_by_keys(ui: &egui::Ui, camera: &mut OrbitCamera, height: f32) -> bool {
-    if ui.memory(|memory| memory.focused().is_some()) {
-        return false;
-    }
-    let (dt, command, shift, [left, right, up, down, zoom_in, zoom_out]) = ui.input(|input| {
-        let held = |keys: &[egui::Key]| keys.iter().any(|&key| input.key_down(key));
-        (
-            input.stable_dt.min(0.1),
-            input.modifiers.command,
-            input.modifiers.shift,
-            [
-                held(&[egui::Key::ArrowLeft]),
-                held(&[egui::Key::ArrowRight]),
-                held(&[egui::Key::ArrowUp]),
-                held(&[egui::Key::ArrowDown]),
-                held(&[egui::Key::Plus, egui::Key::Equals]),
-                held(&[egui::Key::Minus]),
-            ],
-        )
-    });
-    let axis = |negative: bool, positive: bool| f32::from(positive) - f32::from(negative);
-    // Arrows alone step through frames and modes.
-    let arrows = command || shift;
-    let (x, y) = if arrows {
-        (axis(left, right), axis(up, down))
-    } else {
-        (0.0, 0.0)
-    };
-    let z = axis(zoom_out, zoom_in);
-    if x == 0.0 && y == 0.0 && z == 0.0 {
-        return false;
-    }
-    if command {
-        let step = KEY_PAN_SPEED * height * dt;
-        camera.pan(x * step, y * step, height);
-    } else if shift {
-        camera.rotate(x * KEY_ROTATE_SPEED * dt, y * KEY_ROTATE_SPEED * dt);
-    }
-    camera.zoom((z * KEY_ZOOM_SPEED * dt).exp());
-    true
-}
-
-/// Presses of the arrows without modifiers, repeats included: right and down count forward, left
-/// and up back. Not while a widget has the focus.
-fn arrow_steps(ui: &egui::Ui) -> i32 {
-    if ui.memory(|memory| memory.focused().is_some()) {
-        return 0;
-    }
-    ui.input(|input| {
-        if input.modifiers.any() {
-            return 0;
-        }
-        let presses = |key| input.num_presses(key) as i32;
-        presses(egui::Key::ArrowRight) + presses(egui::Key::ArrowDown)
-            - presses(egui::Key::ArrowLeft)
-            - presses(egui::Key::ArrowUp)
-    })
-}
-
 impl eframe::App for MolvizApp {
     fn raw_input_hook(&mut self, context: &egui::Context, raw_input: &mut egui::RawInput) {
         if let Some(safe_area) = &self.safe_area {
@@ -2472,27 +2939,43 @@ impl eframe::App for MolvizApp {
             }
         }
         self.open_incoming();
+        self.dispatch_shortcuts(ui);
 
         // The root Ui covers the parts under system bars too; the app keeps out of them, and the
         // clear colour fills them with the background of the scene.
         let content = ui.ctx().content_rect();
         ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
-            #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             self.poll_calculation(ui.ctx());
             self.layout(ui, frame);
             self.finish_navigation(ui.ctx());
-            #[cfg(not(any(target_arch = "wasm32",target_os = "android")))]
+            self.energy_pattern_dialog(ui.ctx());
+            self.export_dialog(ui.ctx());
+            self.preferences_dialog(ui.ctx());
+            #[cfg(feature = "plugins")]
+            self.extension_dialog(ui.ctx());
+            #[cfg(all(
+                feature = "calculation",
+                not(any(target_arch = "wasm32", target_os = "android"))
+            ))]
             self.calculation_dialog(ui);
         });
     }
 }
 
 impl MolvizApp {
-    fn has_result_panel(&self) -> bool {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-        { self.viewer.calculation().is_some() && self.viewer.project().is_none() }
-        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
-        { false }
+    fn editing(&self) -> bool {
+        #[cfg(feature = "editor")]
+        {
+            self.editor.is_some()
+        }
+        #[cfg(not(feature = "editor"))]
+        {
+            false
+        }
     }
 
     /// Whether there is anything to choose between: several sections, or modes.
@@ -2505,16 +2988,21 @@ impl MolvizApp {
     }
 
     fn layout(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        #[cfg(feature = "editor")]
         if self.editor.is_some() {
             self.editor_layout(ui, frame);
             return;
         }
         // A wide window has a side panel; a phone and a narrow window a drawer instead. Either is
         // only worth it with something to choose from.
+        #[cfg(feature = "view")]
         let view_width = if self.view_panel.open && !self.source.visible { 286. } else { 0. };
-        let result = self.has_result_panel();
-        let wide = if result { 705. } else { WIDE_LAYOUT };
-        let access = match (self.has_choices(), ui.available_width() >= (wide + view_width).min(1000.)) {
+        #[cfg(not(feature = "view"))]
+        let view_width = 0.;
+        let access = match (
+            self.has_choices(),
+            ui.available_width() >= (WIDE_LAYOUT + view_width).min(1000.),
+        ) {
             (false, _) => SectionsAccess::None,
             (true, true) if !self.touch => SectionsAccess::PanelToggle,
             (true, _) => SectionsAccess::Drawer,
@@ -2525,22 +3013,27 @@ impl MolvizApp {
         } else {
             egui::Panel::top("toolbar").show(ui, |ui| {
                 #[cfg(not(target_arch = "wasm32"))]
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    widgets::repository_link(ui, self.github_icon.id(), 30.0);
-                    ui.vertical(|ui| self.toolbar(ui, access));
-                });
+                if ui.available_width() >= 350. {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        widgets::repository_link(ui, self.github_icon.id(), 30.0);
+                        ui.vertical(|ui| self.toolbar(ui, access));
+                    });
+                } else {
+                    self.toolbar(ui, access);
+                }
                 #[cfg(target_arch = "wasm32")]
                 self.toolbar(ui, access);
             });
         }
-        if !self.source.visible {
+        #[cfg(feature = "view")]
+        if !self.source.visible && self.viewer.module_enabled(Builtin::View) {
             self.view_panel.show(ui, &mut self.viewer);
         }
         if access == SectionsAccess::PanelToggle && self.side_panel && ui.available_width() >= 700.0 {
             egui::Panel::left("sections")
                 .resizable(true)
                 .default_size(300.0)
-                .size_range(if result { 259.0..=(ui.available_width() * 0.55).min(640.0) } else { 180.0..=640.0 })
+                .size_range(180.0..=640.0)
                 .show(ui, |ui| self.side_panel(ui));
         }
         if self.viewer.vibrations().is_some()
@@ -2599,36 +3092,6 @@ fn pointer_ray(camera: &OrbitCamera, rect: Rect, pointer: egui::Pos2) -> (Vec3, 
     camera.ray(ndc, rect.aspect_ratio())
 }
 
-fn navigate(ui: &egui::Ui, response: &egui::Response, rect: Rect, camera: &mut OrbitCamera, rotate: bool) {
-    let multi_touch = ui.input(|input| input.multi_touch());
-    if let Some(touch) = multi_touch.filter(|_| response.contains_pointer() || response.dragged()) {
-        camera.zoom(touch.zoom_delta);
-        camera.roll(touch.rotation_delta);
-        camera.pan(
-            touch.translation_delta.x,
-            touch.translation_delta.y,
-            rect.height(),
-        );
-        // InputState::zoom_delta also includes this pinch.
-        return;
-    }
-    if rotate && response.dragged_by(PointerButton::Primary) {
-        let delta = response.drag_delta() * ROTATE_SPEED;
-        camera.rotate(delta.x, delta.y);
-    } else if response.dragged_by(PointerButton::Secondary)
-        || response.dragged_by(PointerButton::Middle)
-    {
-        let delta: Vec2 = response.drag_delta();
-        camera.pan(delta.x, delta.y, rect.height());
-    }
-
-    if response.hovered() {
-        let (scroll, pinch) =
-            ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
-        camera.zoom((scroll * SCROLL_ZOOM_SPEED).exp() * pinch);
-    }
-}
-
 fn background(ui: &egui::Ui) -> [u8; 3] {
     if ui.visuals().dark_mode {
         BACKGROUND_DARK
@@ -2659,7 +3122,7 @@ mod tests {
             }
             context
                 .run_ui(input, |ui| {
-                    move_by_keys(ui, &mut camera, 600.0);
+                    Controls::default().move_camera(ui, &mut camera, 600.0);
                 })
                 .drop_without_applying_deltas();
         }
@@ -2700,7 +3163,7 @@ mod tests {
                 ..Default::default()
             };
             context
-                .run_ui(input, |ui| steps = arrow_steps(ui))
+                .run_ui(input, |ui| steps = Controls::default().steps(ui))
                 .drop_without_applying_deltas();
             steps
         };

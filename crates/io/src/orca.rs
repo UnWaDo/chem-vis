@@ -2,11 +2,11 @@
 
 use std::io::{BufRead, BufReader};
 
-use molviz_core::{CalcResult, Element, Excitation, Vibrations};
+use molviz_core::{CalcResult, Element, Excitation, Mode, Vibrations};
 use molviz_vfs::ReadSeek;
 
 use crate::ParseError;
-use crate::steps::{Geometry, Steps, mode};
+use crate::steps::{Block, Geometry, Steps, mode};
 use crate::text::{Lines, parse_floats};
 
 /// Lines before the data of a section that may be skipped, such as explanations and rulers.
@@ -23,6 +23,7 @@ enum Section {
     OptimizationCycle(u32),
     ScanStep,
     Frequencies,
+    ThermalFrequency(f64),
     NormalModes,
     IrSpectrum,
     RamanSpectrum,
@@ -53,6 +54,15 @@ fn section(line: &str) -> Option<Section> {
     if let Some(rest) = line.strip_prefix("FINAL SINGLE POINT ENERGY") {
         return rest.trim().parse().ok().map(Section::Energy);
     }
+    if let Some(rest) = line.strip_prefix("freq.") {
+        let (value, _) = rest.split_once("E(vib)")?;
+        return value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(Section::ThermalFrequency);
+    }
     // In a box of stars, as "*   GEOMETRY OPTIMIZATION CYCLE   1   *".
     let inner = line.strip_prefix('*')?.trim_end_matches('*').trim();
     if inner.starts_with("RELAXED SURFACE SCAN STEP") {
@@ -76,22 +86,38 @@ impl PendingVibrations {
         let Some(frame) = self.frame else {
             return;
         };
+        let dimension = steps.positions(frame).len() * 3;
+        if self.frequencies.len() != dimension {
+            return;
+        }
         let modes = self
             .frequencies
             .iter()
-            .zip(&self.columns)
             .enumerate()
             // The six (or five) of translation and rotation.
-            .filter(|(_, (frequency, _))| frequency.abs() > 1e-3)
-            .filter_map(|(index, (&frequency, column))| {
+            .filter(|(_, frequency)| frequency.is_finite() && frequency.abs() > 1e-3)
+            .map(|(index, &frequency)| {
                 let intensity = self
                     .intensities
                     .iter()
                     .find(|(i, _)| *i == index)
                     .map(|&(_, v)| v);
-                let mut mode = mode(frequency, intensity, column)?;
-                mode.raman_activity = self.activities.iter().find(|(i, _)| *i == index).map(|&(_, v)| v);
-                Some(mode)
+                let mut mode = self
+                    .columns
+                    .get(index)
+                    .filter(|column| column.len() == dimension)
+                    .and_then(|column| mode(frequency, intensity, column))
+                    .unwrap_or(Mode {
+                        frequency,
+                        ir_intensity: intensity,
+                        ..Mode::default()
+                    });
+                mode.raman_activity = self
+                    .activities
+                    .iter()
+                    .find(|(i, _)| *i == index)
+                    .map(|&(_, v)| v);
+                mode
             })
             .collect();
         steps.add_vibrations(Vibrations {
@@ -106,9 +132,14 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
     let mut lines = Lines::with_summary(BufReader::new(file), crate::Format::Orca);
     let mut steps = Steps::default();
     let mut pending: Option<PendingVibrations> = None;
+    let mut thermal = std::collections::BTreeMap::<usize, Vec<Mode>>::new();
+    let mut previous_thermal = false;
 
     while let Some(line) = lines.next_line()? {
-        match section(line) {
+        let section = section(line);
+        let continued = previous_thermal;
+        previous_thermal = matches!(section, Some(Section::ThermalFrequency(_)));
+        match section {
             None => {}
             Some(Section::Geometry) => match read_geometry(&mut lines)? {
                 Block::Complete((elements, positions)) => {
@@ -121,6 +152,19 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
             Some(Section::OptimizationCycle(1)) => steps.begin_optimization(),
             Some(Section::OptimizationCycle(_)) => steps.in_optimization(),
             Some(Section::ScanStep) => steps.mark_scan(),
+            Some(Section::ThermalFrequency(frequency)) => {
+                if let Some(frame) = steps.last_frame() {
+                    let modes = thermal.entry(frame).or_default();
+                    // Repeated temperatures print the very same list.
+                    if !continued {
+                        modes.clear();
+                    }
+                    modes.push(Mode {
+                        frequency,
+                        ..Mode::default()
+                    });
+                }
+            }
             Some(Section::Frequencies) => {
                 if let Some(done) = pending.take() {
                     done.finish(&mut steps);
@@ -134,7 +178,10 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
                 });
             }
             Some(Section::NormalModes) => {
-                if let Some(pending) = &mut pending {
+                if let Some(pending) = &mut pending
+                    && let Some(frame) = pending.frame
+                    && pending.frequencies.len() == steps.positions(frame).len() * 3
+                {
                     pending.columns = read_normal_modes(&mut lines, pending.frequencies.len())?;
                 }
             }
@@ -161,17 +208,18 @@ pub(crate) fn open(file: Box<dyn ReadSeek>) -> Result<CalcResult, ParseError> {
     if let Some(done) = pending {
         done.finish(&mut steps);
     }
+    for (frame, modes) in thermal {
+        if !steps.has_vibrations(frame) {
+            steps.add_vibrations(Vibrations {
+                positions: steps.positions(frame).to_vec(),
+                frame: Some(frame),
+                modes,
+            });
+        }
+    }
     let mut result = steps.finish()?;
     result.summary = lines.take_summary();
     Ok(result)
-}
-
-pub(crate) enum Block<T> {
-    Complete(T),
-    /// Not what was expected; the rest of the file may still be fine.
-    Invalid,
-    /// The file ends inside the block.
-    Cut,
 }
 
 /// Atom lines like `C  0.000  1.396  0.000` after a ruler, up to a blank line.
@@ -227,12 +275,13 @@ fn read_frequencies(lines: &mut Lines<impl BufRead>) -> Result<Vec<f64>, ParseEr
 }
 
 /// The 3N × 3N table of displacements, printed six columns at a time under a row of column
-/// numbers. Returns one column per mode; a cut table leaves NaN in the missing places.
+/// numbers. Grow columns only as actual rows arrive. A truncated log may still
+/// contain useful frequencies, even if a whole block of vectors is missing.
 fn read_normal_modes(
     lines: &mut Lines<impl BufRead>,
     size: usize,
 ) -> Result<Vec<Vec<f32>>, ParseError> {
-    let mut columns = vec![vec![f32::NAN; size]; size];
+    let mut columns = vec![Vec::new(); size];
     let mut started = false;
     let mut skipped = 0;
     'blocks: while let Some(line) = lines.next_line()? {
@@ -260,16 +309,22 @@ fn read_normal_modes(
             if row.is_none() && rows == 0 && fields.len() == header.len() {
                 continue;
             }
-            rows += 1;
             let (Some(row), true) = (row, fields.len() == header.len() + 1) else {
                 break 'blocks;
             };
-            if row >= size {
+            if row != rows {
                 break 'blocks;
             }
             for (&column, field) in header.iter().zip(&fields[1..]) {
-                columns[column][row] = field.parse().unwrap_or(f32::NAN);
+                if columns[column].len() != row {
+                    break 'blocks;
+                }
+                columns[column].push(field.parse().unwrap_or(f32::NAN));
             }
+            rows += 1;
+        }
+        if header.last() == size.checked_sub(1).as_ref() {
+            break;
         }
     }
     Ok(columns)
@@ -596,12 +651,18 @@ mod tests {
         let cut = WATER_OPT_FREQ.find("NORMAL MODES").unwrap() + 200;
         let result = parse(&WATER_OPT_FREQ[..cut]).unwrap();
         assert_eq!(result.trajectory.num_frames(), 3);
-        assert!(result.vibrations().next().is_none());
+        let partial = result.vibrations().next().unwrap();
+        assert_eq!(partial.modes.len(), 3);
+        assert!(partial.modes.iter().all(|m| m.displacements.is_empty()));
 
         for end in (0..WATER_OPT_FREQ.len()).step_by(7) {
             if let Ok(result) = parse(&WATER_OPT_FREQ[..end]) {
                 for v in result.vibrations() {
-                    assert!(v.modes.iter().all(|m| m.displacements.len() == 3));
+                    assert!(
+                        v.modes
+                            .iter()
+                            .all(|m| matches!(m.displacements.len(), 0 | 3))
+                    );
                 }
             }
         }

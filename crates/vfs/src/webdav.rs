@@ -619,6 +619,24 @@ mod tests {
             Remote::from_share_link("https://cloud.example.org/s/Ab12?dir=/x", "pw").unwrap();
         assert_eq!(short.url, "https://cloud.example.org/public.php/webdav/");
         assert_eq!(short.password, "pw");
+        let prefixed = Remote::from_share_link(
+            "https://cloud.example.org/storage/index.php/s/abc_4-A/download",
+            "",
+        )
+        .unwrap();
+        assert_eq!(
+            prefixed.url,
+            "https://cloud.example.org/storage/public.php/webdav/"
+        );
+        assert_eq!(prefixed.user, "abc_4-A");
+        assert!(
+            Remote::from_share_link(
+                "https://cloud.example.org/remote.php/dav/files/me/s/project",
+                ""
+            )
+            .is_none()
+        );
+        assert!(Remote::from_share_link("https://a:b@example.org/s/token", "").is_none());
         assert!(Remote::from_share_link("https://example.org/files/a", "").is_none());
         assert!(Remote::from_share_link("ftp://example.org/s/abc", "").is_none());
     }

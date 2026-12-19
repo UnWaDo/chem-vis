@@ -11,7 +11,17 @@ use molviz_io::{Format, ParseError, detect_format};
 fn corpus() {
     let list = match std::env::var_os("MOLVIZ_CORPUS") {
         Some(path) => std::fs::read_to_string(path).expect("corpus list"),
-        None => ["water-opt-freq.gaussian.log", "water-opt-freq.orca.out", "water.xtb-g98.out"]
+        None => [
+            "water.xyz",
+            #[cfg(feature = "gaussian")]
+            "water-opt-freq.gaussian.log",
+            #[cfg(feature = "gaussian")]
+            "water.xtb-g98.out",
+            #[cfg(feature = "orca")]
+            "water-opt-freq.orca.out",
+            #[cfg(feature = "orca")]
+            "hydrogen.orca.hess",
+        ]
             .map(|name| format!("open\t{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR")))
             .join("\n"),
     };
@@ -35,12 +45,12 @@ fn corpus() {
                 let modes = result.vibrations().last().map_or(0, |v| v.modes.len());
                 let sets = result.vibrations().count();
                 let energies = result.energies.as_ref().map_or(0, |e| e.len());
-                // Every frame must be readable and of the same size, and sections must point at
-                // frames that exist.
+                // Independent structures may have different topologies.
                 assert!(frames > 0, "{}", path.display());
                 for index in 0..frames {
-                    let frame = result.trajectory.read_frame(index).unwrap();
-                    assert_eq!(frame.positions.len(), result.topology.elements.len());
+                    let (frame, topology) = result.trajectory.read_record(index).unwrap();
+                    let topology = topology.as_ref().unwrap_or(&result.topology);
+                    assert_eq!(frame.positions.len(), topology.elements.len());
                 }
                 // As "Optimization 24, modes 48 at 23".
                 let mut outline = Vec::new();
@@ -82,18 +92,19 @@ fn corpus() {
                 );
             }
             Err(error) => {
-                let expected = !required && matches!(
-                    (format, &error),
-                    (
-                        Some(
-                            Format::XtbLog
-                                | Format::CrestLog
-                                | Format::LammpsLog
-                                | Format::OpenMmCsv
-                        ),
-                        ParseError::NoCoordinates { .. }
-                    ) | (Some(Format::OrcaHessian), ParseError::HessianCompanion) | (None, ParseError::UnknownFormat)
-                );
+                let expected = !required
+                    && matches!(
+                        (format, &error),
+                        (
+                            Some(
+                                Format::XtbLog
+                                    | Format::CrestLog
+                                    | Format::LammpsLog
+                                    | Format::OpenMmCsv
+                            ),
+                            ParseError::NoCoordinates { .. }
+                        ) | (None, ParseError::UnknownFormat)
+                    );
                 println!(
                     "{}\t{format:?}\t{error}\t{}",
                     if expected { "skip" } else { "FAIL" },

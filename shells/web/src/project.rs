@@ -36,13 +36,30 @@ struct DatasetLoad {
 #[derive(Default)]
 pub struct BrowserProject {
     heads: BTreeMap<String, FileHead>,
+    modules: molviz_app::modules::Selection,
 }
 
 #[wasm_bindgen]
 impl BrowserProject {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            modules: molviz_app::settings::Storage::new("molviz")
+                .settings()
+                .modules,
+            ..Self::default()
+        }
+    }
+
+    /// Keep all headers so a reader can be re-enabled without scanning
+    /// the folder again. Do not warm the cache for disabled readers.
+    pub fn should_prefetch(&self, path: &str) -> bool {
+        self.heads.get(path).is_some_and(|head| {
+            head.format.map_or_else(
+                || self.modules.enabled(molviz_app::modules::Builtin::Md),
+                |format| self.modules.reader_enabled(format),
+            )
+        })
     }
 
     pub fn head_size(&self) -> usize {

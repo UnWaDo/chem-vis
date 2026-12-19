@@ -2,6 +2,9 @@
 /build
 *.apk
 *.keystore
+*.p12
+*.jks
+*.dpapi
 
 /dist/
 

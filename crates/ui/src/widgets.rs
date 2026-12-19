@@ -6,6 +6,14 @@ use molviz_core::{FrameSetKind, Mode, Section};
 use crate::plots::{MARKER_COLOR, PLOT_COLOR};
 use crate::units::EnergyUnit;
 
+/// Anchor a form by its header. A centred variable-height area moves the input
+/// fields under the pointer while a preview, message or tab changes size.
+pub fn form_modal(id: egui::Id, height: f32, body_height: f32) -> egui::Modal {
+    let top = ((height - body_height - 120.) * 0.5).max(0.);
+    let area = egui::Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0., top));
+    egui::Modal::new(id).area(area)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn repository_link(ui: &mut egui::Ui, icon_id: egui::TextureId, size: f32) {
     let icon = egui::Image::new((icon_id, vec2(20.0, 20.0)));
@@ -107,6 +115,10 @@ pub fn section_labels(sections: &[Section]) -> Vec<String> {
                     format!("{title} · {}", count(set.frames.len(), unit))
                 }
                 Section::Vibrations(vibrations) => {
+                    let title = match vibrations.frame {
+                        Some(frame) if total > 1 => format!("Frequencies at frame {}", frame + 1),
+                        _ => title,
+                    };
                     let modes = count(vibrations.modes.len(), "mode");
                     let imaginary = vibrations
                         .modes
@@ -237,6 +249,9 @@ pub fn energy_plot(
         if energy.is_finite() {
             run.push(pos2(x(frame), y(energy)));
         } else if !run.is_empty() {
+            if run.len() == 1 {
+                painter.circle_filled(run[0], 2.5, PLOT_COLOR);
+            }
             painter.line(std::mem::take(&mut run), stroke);
         }
     }

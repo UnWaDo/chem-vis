@@ -35,7 +35,7 @@ impl Screen {
         let mut app = MolvizApp::new(
             &cc,
             Startup {
-                save_xyz: Some(Box::new(|_| {})),
+                save_file: Some(Box::new(|_, _| {})),
                 output_folder: Some(Box::new(|| None)),
                 import_view: Some(Box::new(|| Ok(None))),
                 export_view: Some(Box::new(|_| Ok(()))),
@@ -123,8 +123,40 @@ impl Screen {
             .1
     }
 
+    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        for pressed in [true, false] {
+            self.draw(
+                vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                None,
+            );
+        }
+        self.draw(
+            vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+            None,
+        );
+    }
+
     fn click(&mut self, label: &str) {
         self.click_at(self.position(label));
+    }
+
+    fn click_prefix(&mut self, prefix: &str) {
+        let p = self
+            .text
+            .iter()
+            .find(|(t, _)| t.starts_with(prefix))
+            .unwrap_or_else(|| panic!("Missing {prefix}: {:?}", self.text))
+            .1;
+        self.click_at(p);
     }
 
     fn click_at(&mut self, pos: egui::Pos2) {
@@ -244,9 +276,10 @@ fn desktop_view_profiles() {
     let radii = s.app.viewer.atom_radii().to_vec();
     let original = s.app.viewer.calculation_input().unwrap();
     s.click("View");
-    s.click("Element sizes");
+    s.click("Elements");
     s.settle("radii");
-    s.click_at(s.position("H") + vec2(116., 0.));
+    s.click("H");
+    s.click_at(s.position("Size") + vec2(116., 0.));
     s.settle("resized");
     let new = s.app.viewer.atom_radii();
     assert_eq!(radii[0], new[0]);
@@ -256,6 +289,7 @@ fn desktop_view_profiles() {
     let p = s.app.viewer.displayed_positions(0.)[1];
     let origin = p + Vec3::X * (new[1] + radii[1]) * 0.5 + Vec3::Z * 5.;
     assert_eq!(s.app.viewer.pick(origin, -Vec3::Z), Some(1));
+    s.click("Elements");
     s.click("Iso");
     s.settle("isometric");
     s.click("Orthographic");
@@ -336,6 +370,81 @@ impl Screen {
 
 #[test]
 #[ignore = "uses a GPU"]
+fn desktop_place_multiple_fragments_until_escape() {
+    let mut s = Screen::new();
+    s.settle("build-start");
+    s.click("Edit");
+    s.settle("build-editor");
+    s.click("Build");
+    s.settle("build-tools");
+    s.click("Organic");
+    s.settle("build-fragments");
+    s.click("Methyl");
+    for (x, count, name) in [(180., 7, "build-first"), (900., 11, "build-second")] {
+        s.click_at(egui::pos2(x, 340.));
+        s.settle(name);
+        assert!(s.text.iter().any(|(label, _)| label == "Methyl"));
+        let model = &s.app.editor.as_ref().unwrap().model;
+        assert_eq!(model.export_structure().elements.len(), count);
+    }
+    s.key(egui::Key::Escape, egui::Modifiers::NONE);
+    s.settle("build-select");
+    assert!(s.text.iter().any(|(label, _)| label == "Group"));
+    s.click_at(egui::pos2(360., 520.));
+    let model = &s.app.editor.as_ref().unwrap().model;
+    assert_eq!(model.export_structure().elements.len(), 11);
+}
+
+#[test]
+#[ignore = "uses a GPU"]
+fn desktop_save_fragment_and_repeated_library_placement() {
+    let mut s = Screen::new();
+    s.settle("library-start");
+    s.click("Edit");
+    s.click("Build");
+    s.settle("library-build");
+    s.click("Library");
+    s.settle("library-small");
+    s.click("Bicyclic");
+    s.settle("library-rings");
+    s.click("Norbornane");
+    s.settle("library-norbornane");
+    s.click("Place separately");
+    s.settle("library-ready");
+    s.click_at(egui::pos2(165., 390.));
+    s.settle("library-placed");
+    assert_eq!(s.app.editor.as_ref().unwrap().model.atom_count(), 22);
+    s.click("Save fragment");
+    s.settle("library-save");
+    s.click("Fragment name");
+    s.draw(vec![egui::Event::Text("My cage".into())], None);
+    s.settle("library-save-name");
+    s.click("Save");
+    s.settle("library-saved");
+    assert_eq!(
+        s.app.viewer.saved_fragment("My cage").unwrap().atom_count(),
+        19
+    );
+    s.click("Place separately");
+    s.settle("library-pick");
+    for (x, count) in [(965., 41), (80., 60)] {
+        s.click_at(egui::pos2(x, 512.));
+        s.settle(&format!("library-{count}"));
+        assert_eq!(s.app.editor.as_ref().unwrap().model.atom_count(), count);
+    }
+    s.click("Place · My cage");
+    s.settle("library-my");
+    s.size = [360, 640];
+    s.settle("library-phone");
+    s.size = [1080, 700];
+    s.settle("library-wide");
+    s.click("Delete fragment");
+    s.click("Confirm deletion");
+    assert!(s.app.viewer.saved_fragment("My cage").is_err());
+}
+
+#[test]
+#[ignore = "uses a GPU"]
 fn desktop_editor_xyz_roundtrip() {
     let mut s = Screen::new();
     s.settle("xyz-source");
@@ -357,8 +466,6 @@ fn desktop_editor_xyz_roundtrip() {
     assert!(s.app.editor.is_none());
     assert_eq!(s.app.viewer.name(), Some("structure.xyz"));
     assert_eq!(s.app.viewer.calculation_input().unwrap(), edited);
-    s.click("Tools");
-    s.settle("xyz-tools");
     s.click("Source");
     s.settle("xyz-text");
     assert!(s.app.source.visible);
@@ -466,6 +573,7 @@ fn desktop_background_job_and_snapshot() {
     let optimized = s.app.viewer.calculation_input().unwrap();
     assert_ne!(optimized, input);
     assert!(!s.app.calculation.open);
+    s.click("Summary");
     s.click("Use geometry");
     s.settle("job-changed");
     assert!(
@@ -489,6 +597,7 @@ fn desktop_background_job_and_snapshot() {
     s.click_last_result();
     s.settle("job-reopened");
     assert_eq!(s.app.viewer.calculation_input().unwrap(), optimized);
+    s.click("Summary");
     s.click("Use geometry");
     s.settle("job-applied");
     let draft = &mut s.app.editor.as_mut().unwrap().model;
@@ -539,12 +648,16 @@ fn desktop_rerun_and_back() {
     s.settle("repeat-750");
     s.size = [480, 620];
     s.settle("repeat-480");
-    s.click("xTB");
+    s.click("Panel");
     s.settle("repeat-drawer");
     assert!(s.app.drawer);
-    s.click("Structure");
+    s.click_prefix("Geometries ·");
     s.settle("repeat-structure");
-    s.click("Log");
+    if s.app.drawer {
+        s.key(egui::Key::Escape, egui::Modifiers::NONE);
+    }
+    s.settle("repeat-closed");
+    s.key(egui::Key::S, egui::Modifiers::NONE);
     s.settle("repeat-log");
     assert!(!s.app.drawer && s.app.source.visible);
     s.size = [1080, 700];
@@ -555,9 +668,12 @@ fn desktop_rerun_and_back() {
     assert_eq!(s.app.viewer.selection(), &[2]);
     assert_eq!(s.app.viewer.mode(), Some(1));
     assert!(!s.app.source.visible);
-    s.click("Structure");
+    s.click_prefix("Geometries ·");
+    s.click("Summary");
     s.settle("repeat-metrics");
-    s.click(&format!("{:.9} Eh", first.energy));
+    let metric = &s.app.viewer.summary()[0].entries[0];
+    assert!((metric.value.parse::<f64>().unwrap() - first.energy).abs() < 1e-8);
+    s.click_prefix("Energy\n");
     s.settle("repeat-line");
     assert!(s.app.source.selected.is_some() && s.app.source.visible);
     s.click("Molecule");
@@ -608,10 +724,11 @@ fn desktop_result_orbitals_accept_cube_and_survive_edit() {
     s.click("LUMO");
     s.settle("cube-held");
     assert_eq!(s.app.viewer.held_surfaces().count(), 1);
-    s.click("Structure");
+    s.click("Sections");
+    s.click_prefix("Geometries ·");
     s.settle("cube-hidden");
     assert!(s.app.viewer.volume_fields().is_empty());
-    s.click("Orbitals");
+    s.click("Volume");
     s.settle("cube-restored");
     let options = s.app.viewer.volume_options();
     assert_eq!((options.field, options.map), (4, Some(6)));
@@ -662,19 +779,21 @@ fn desktop_calculation_flow() {
     screen.settle("result");
     assert_eq!(screen.app.viewer.name(), Some("GFN2-xTB"));
     assert_ne!(screen.app.viewer.calculation_input().unwrap(), original);
-    screen.click("Log");
+    screen.click("Source");
     screen.settle("report");
     assert!(screen.app.source.visible && screen.app.viewer.has_source());
-    screen.click("Log");
+    screen.click("Molecule");
     screen.click("Tools");
     screen.settle("result-tools");
     screen.click("Rebond");
     screen.settle("rebonded");
     assert!(!screen.app.source.visible);
-    screen.click("Steps");
+    screen.click_prefix("Optimization ·");
     screen.settle("path");
     assert!(screen.app.viewer.num_frames() > 1);
-    screen.click("Orbitals");
+    screen.click_prefix("1 · ");
+    assert_eq!(screen.app.viewer.frame(), 0);
+    screen.click("Volume");
     screen.settle("homo");
     assert!(screen.app.viewer.volume_range().is_some());
     screen.click("LUMO");
@@ -704,13 +823,15 @@ fn desktop_calculation_flow() {
     assert!(screen.app.viewer.appearance().axes);
     screen.click("View");
     assert_eq!(screen.app.viewer.volume_options().field, 4);
-    screen.click("Frequencies");
+    screen.click("Sections");
+    screen.click_prefix("Frequencies ·");
     screen.settle("modes");
     screen.size = [480, 620];
     screen.settle("modes-compact");
     screen.size = [1080, 700];
     screen.settle("modes-wide");
     assert!(screen.app.viewer.is_animating());
+    screen.click("Summary");
     screen.click("Edit optimized");
     screen.settle("optimized");
     assert!(screen.app.viewer.calculation().is_none());
@@ -736,4 +857,332 @@ fn desktop_calculation_flow() {
     screen.click("View");
     screen.click("Calculate");
     screen.settle("from-editor");
+}
+
+#[test]
+#[ignore = "off-screen GPU workflow"]
+fn desktop_settings_shortcuts_and_export() {
+    use egui::{Key, Modifiers as M};
+    let mut s = Screen::new();
+    s.settle("settings-before");
+    s.key(Key::Comma, M::CTRL);
+    s.settle("settings-mouse");
+    s.click("Shortcuts");
+    s.settle("settings-keys");
+    s.click("Ctrl+S");
+    s.key(Key::F6, M::NONE);
+    s.settle("settings-bound");
+    s.click("Modules");
+    s.settle("settings-modules");
+    s.click("Structure editor");
+    s.click("Apply");
+    s.settle("settings-applied");
+    assert!(!s.app.viewer.module_enabled(Builtin::Editor));
+    s.key(Key::E, M::NONE);
+    assert!(!s.app.editing());
+    s.key(Key::S, M::CTRL);
+    assert!(s.app.export.is_none());
+    s.key(Key::F6, M::NONE);
+    s.settle("export-xyz");
+    assert!(s.app.export.is_some());
+    s.click("XYZ");
+    s.settle("export-formats");
+    s.click("Gaussian input");
+    s.settle("export-gjf");
+    s.click("Edit as template");
+    s.settle("export-template");
+    s.click("Template name");
+    s.draw(vec![egui::Event::Text("Water template".into())], None);
+    s.settle("export-name");
+    s.click("Save template");
+    s.settle("export-saved");
+    assert!(
+        s.app
+            .viewer
+            .export_templates()
+            .contains_key("Water template")
+    );
+    s.size = [375, 665];
+    s.settle("export-phone");
+    s.click("Cancel");
+    s.key(Key::Comma, M::CTRL);
+    s.settle("settings-phone");
+    for width in [375, 320] {
+        s.size = [width, 665];
+        s.settle(&format!("controls-{width}"));
+        assert!(s.position("Settings").x > 34.);
+        assert!(
+            s.text
+                .iter()
+                .filter(|(label, _)| label.ends_with('×'))
+                .all(|(_, p)| p.x < width as f32 - 24.)
+        );
+    }
+    s.click("Modules");
+    s.settle("modules-phone");
+    s.click("Cancel");
+}
+
+#[test]
+#[ignore = "off-screen GPU workflow"]
+fn desktop_choose_presets_and_adjust_an_absent_element() {
+    let mut s = Screen::new();
+    s.settle("preset-before");
+    s.click("Ball and stick");
+    s.settle("preset-dropdown");
+    s.click("Night");
+    assert_eq!(s.app.viewer.background(), Some([15, 23, 38]));
+    s.click("View");
+    s.click("Elements");
+    s.settle("present-only");
+    s.click("All 118 + X");
+    s.settle("all-elements");
+    s.click("Symbol or atomic number");
+    s.draw(vec![egui::Event::Text("118".into())], None);
+    s.settle("element-118");
+    assert!(s.text.iter().any(|(label, _)| label == "Og"));
+    s.click_at(s.position("Size") + vec2(98., 0.));
+    s.settle("element-118-changed");
+    assert!(s.app.viewer.appearance().element_scales.contains_key("Og"));
+    s.click("Colors");
+    s.settle("all-colors");
+    assert!(s.text.iter().any(|(label, _)| label == "Og"));
+    s.click("Saved");
+    s.settle("preset-startup");
+    s.click("Default");
+    s.settle("preset-options");
+    // Both the gallery and the startup list have a Print entry. Use the popup.
+    let pos = s.text.iter().rev().find(|(t, _)| t == "Print").unwrap().1;
+    s.click_at(pos);
+    assert_eq!(s.app.viewer.default_builtin_view(), Some("Print"));
+}
+
+#[cfg(feature = "plugins")]
+#[test]
+#[ignore = "GPU and compiled modules/atom_table.rs"]
+fn desktop_install_module_and_export() {
+    let mut s = Screen::new();
+    let dir = std::env::temp_dir().join(format!("molviz-install-ui-{}", std::process::id()));
+    s.app.viewer.use_storage(&dir);
+    let inbox = s.app.inbox.clone();
+    s.app.extensions = extensions::Extensions::new(Some(Box::new(move |id, ext| {
+        assert_eq!((id, ext), ("", "wasm"));
+        let file = std::fs::File::open(std::env::var_os("MOLVIZ_EXAMPLE_WASM").unwrap()).unwrap();
+        inbox.push(Incoming::extension(id, file));
+    })));
+    s.settle("wasm-start");
+    s.key(egui::Key::Comma, egui::Modifiers::CTRL);
+    s.settle("wasm-settings");
+    s.click("Modules");
+    s.settle("wasm-modules");
+    s.click("Install .wasm…");
+    s.settle("wasm-confirm");
+    s.click("Install");
+    s.settle("wasm-installed");
+    s.click("Apply");
+    s.app.viewer.use_storage(&dir);
+    assert_eq!(s.app.viewer.installed_extensions().len(), 1);
+    s.settle("wasm-file");
+    s.key(egui::Key::S, egui::Modifiers::CTRL);
+    s.settle("wasm-xyz");
+    s.click("XYZ");
+    s.click("Atom table (CSV)");
+    s.settle("wasm-output");
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let result = saved.clone();
+    s.app.save_file = Some(Box::new(move |name, data| {
+        assert_eq!(name, "water.csv");
+        *result.borrow_mut() = data.to_owned();
+    }));
+    s.click("Save file…");
+    assert!(saved.borrow().starts_with("atom,element,x_A,y_A,z_A\n1,O,"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "orca")]
+#[test]
+#[ignore = "off-screen GPU workflow"]
+fn desktop_hessian_and_spectra() {
+    let mut s = Screen::new();
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../io/tests/data/hydrogen.orca.hess");
+    s.app.inbox.push(Incoming::Open(path));
+    s.settle("hess-modes");
+    assert!(s.app.viewer.nearest_frequencies().is_some());
+    let equilibrium = s.app.viewer.export_structure().unwrap().positions;
+    s.app.viewer.set_mode(Some(0));
+    s.settle("hess-running");
+    s.click("Pause");
+    s.settle("hess-held");
+    assert!(!s.app.viewer.is_animating());
+    assert!(s.app.viewer.paused_phase().is_some());
+    s.app.viewer.hold_phase(90.);
+    s.settle("hess-frozen");
+    let held = s.app.viewer.export_structure().unwrap();
+    assert_ne!(held.positions, equilibrium);
+    let expected = held.write(&Default::default()).unwrap();
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let buffer = saved.clone();
+    s.app.save_file = Some(Box::new(move |_, data| {
+        *buffer.borrow_mut() = data.to_owned()
+    }));
+    s.key(egui::Key::S, egui::Modifiers::CTRL);
+    s.settle("hess-export");
+    s.click("Save file…");
+    assert_eq!(&*saved.borrow(), &expected);
+    s.click("Cancel");
+    s.settle("hess-export-closed");
+    s.click("Resume");
+    s.settle("hess-resumed");
+    assert!(s.app.viewer.is_animating());
+    assert_eq!(
+        s.app.viewer.export_structure().unwrap().positions,
+        equilibrium
+    );
+    s.click("Tools");
+    s.settle("hess-tools");
+    assert!(!s.text.iter().any(|(t, _)| t == "Edit structure"));
+    assert_eq!(s.text.iter().filter(|(t, _)| t == "Source").count(), 1);
+    s.click("Vibrational spectra");
+    s.settle("hess-spectra");
+    assert!(s.app.spectrum && s.app.viewer.vibrations().is_some());
+    let thermal = b"* O   R   C   A *\nCARTESIAN COORDINATES (ANGSTROEM)\n--\nO 0 0 0\nH .74 .58 0\nH -.74 .58 0\n\nfreq. 1650.05 E(vib) 0.01\nfreq. 3490.05 E(vib) 0.02\nfreq. 3789.05 E(vib) 0.023\n";
+    s.app.viewer.open(
+        "thermal.log",
+        Box::new(std::io::Cursor::new(thermal.as_slice())),
+    );
+    s.app.after_open();
+    s.app.spectrum = true;
+    s.app.select_frequencies();
+    s.settle("orca-thermal");
+    assert!(
+        s.text
+            .iter()
+            .any(|(t, _)| t.contains("showing frequencies by mode"))
+    );
+    let pos = s
+        .text
+        .iter()
+        .rev()
+        .find(|(t, _)| t.contains("3490."))
+        .unwrap()
+        .1;
+    s.click_at(pos);
+    s.settle("orca-thermal-selected");
+    assert_eq!(s.app.viewer.selected_frequency(), Some(1));
+    assert!(!s.app.viewer.is_animating());
+    if let Some(file) = std::env::var_os("MOLVIZ_ORCA_ZIP") {
+        s.app.inbox.push(Incoming::Open(file.into()));
+        s.settle("orca-archive");
+        assert_eq!(
+            s.app.viewer.num_frames(),
+            150,
+            "{:?} {:?}",
+            s.app.viewer.error,
+            s.app.viewer.project().map(|p| &p.datasets)
+        );
+        s.app.spectrum = true;
+        s.app.select_frequencies();
+        s.settle("orca-spectra");
+        let mut frames = Vec::new();
+        for section in s.app.viewer.sections() {
+            if let Section::Vibrations(v) = section {
+                frames.push(v.frame.unwrap());
+                assert_eq!(v.modes.len(), 39);
+                assert!(v.modes.iter().all(|m| m.displacements.len() == 15));
+            }
+        }
+        assert_eq!(frames, (0..150).step_by(5).collect::<Vec<_>>());
+        assert_eq!(s.app.viewer.frame(), 145);
+        let equilibrium = s.app.viewer.export_structure().unwrap().positions;
+        s.click("-553.9 cm-1");
+        s.settle("orca-imaginary");
+        assert!(s.app.viewer.is_animating());
+        assert_eq!(s.app.viewer.mode(), Some(0));
+        assert_eq!(
+            s.app.viewer.export_structure().unwrap().positions,
+            equilibrium
+        );
+    }
+}
+
+#[test]
+#[ignore = "off-screen GPU workflow"]
+fn desktop_multiple_xyz_energy_regex() {
+    let mut s = Screen::new();
+    let data =
+        b"1\nstep 1 PES=-1.25D+01\nC 0 0 0\n1\nmissing\nX 1 0 0\n1\nstep 3 PES=-10.25\nN 1 1 1";
+    s.app.viewer.open(
+        "trajectory.xyz",
+        Box::new(std::io::Cursor::new(data.as_slice())),
+    );
+    s.app.after_open();
+    s.settle("xyz-energies-start");
+    s.click("Energy regex…");
+    s.settle("xyz-energies-blank");
+    s.click(r"E=(\S+)");
+    s.draw(vec![egui::Event::Text(r"PES=(\S+)".into())], None);
+    s.settle("xyz-energies-matched");
+    assert!(s.text.iter().any(|(t, _)| t.contains("2 of 3 matched")));
+    assert!(s.app.viewer.energy().is_none());
+    s.click("Rule name");
+    s.draw(vec![egui::Event::Text("My PES".into())], None);
+    s.settle("xyz-energies-named");
+    s.click("Save rule");
+    assert!(s.app.viewer.xyz_energy_rules().contains_key("My PES"));
+    s.click("Cancel");
+    s.settle("xyz-energies-cancelled");
+    assert!(s.app.viewer.energy().is_none());
+    s.click("Energy regex…");
+    s.settle("xyz-energies-choose");
+    s.click("Load rule");
+    s.settle("xyz-energies-menu");
+    s.click("My PES");
+    s.size = [375, 665];
+    s.settle("xyz-energies-phone");
+    s.click("Apply");
+    assert_eq!(s.app.viewer.energy(), Some(-12.5));
+    s.size = [1150, 770];
+    s.settle("xyz-energies-applied");
+    s.click("Energy regex…");
+    s.settle("xyz-energies-reopened");
+    s.click("Automatic");
+    s.settle("xyz-energies-auto");
+    s.click("Apply");
+    assert!(s.app.viewer.energy().is_none());
+}
+
+#[test]
+#[ignore = "off-screen GPU workflow"]
+fn desktop_multiple_xyz_expansion_and_x_style() {
+    let mut s = Screen::new();
+    let data = b"1\ncarbon\nC 0 0 0\n\n2\ncharges\nX 1 0 0\nX 0 1 0";
+    s.app.viewer.open(
+        "charge.xyz",
+        Box::new(std::io::Cursor::new(data.as_slice())),
+    );
+    s.app.after_open();
+    s.settle("records-open");
+    s.click("2 · line 5 · charges");
+    s.settle("records-selected");
+    assert_eq!(s.app.viewer.elements(), [Element::UNKNOWN; 2]);
+    s.click("Multiple XYZ · 2");
+    s.settle("records-closed");
+    assert!(!s.text.iter().any(|(t, _)| t.contains("line 5")));
+    s.click("Multiple XYZ · 2");
+    s.settle("records-expanded");
+    assert!(s.text.iter().any(|(t, _)| t == "1 · line 1 · carbon"));
+    s.click("View");
+    s.click("Elements");
+    s.settle("records-x");
+    assert!(s.text.iter().any(|(t, _)| t == "X"));
+    s.click_at(s.position("Size") + vec2(116., 0.));
+    s.settle("records-x-changed");
+    assert!(s.app.viewer.appearance().element_scales.contains_key("X"));
+    s.click("Visible");
+    s.settle("records-invisible");
+    assert_eq!(s.app.viewer.atom_radii(), [0., 0.]);
+    s.click("Reset X");
+    s.settle("records-reset");
+    assert!(s.app.viewer.atom_radii()[0] > 0.);
 }

@@ -3,6 +3,8 @@ use std::fmt::Write;
 
 use super::*;
 mod fragments;
+mod library;
+pub use library::{SavedFragment, molecule_library};
 #[cfg(test)]
 mod tests_geometry;
 mod transforms;
@@ -12,10 +14,9 @@ use transforms::InternalMotion;
 
 #[derive(Clone, Default)]
 struct Geometry {
-    elements: Vec<Element>,
+    topology: Topology,
     positions: Vec<[f32; 3]>,
     selection: Vec<usize>,
-    bonds: Vec<[u32; 2]>,
     groups: Vec<usize>,
     // Consecutive turns on one axis share a reference. Store it with the
     // coordinates so undo and redo also restore the displayed angle.
@@ -56,11 +57,19 @@ impl StructureEditor {
         if let Some(viewer) = source
             && let Some(molecule) = &viewer.molecule
         {
-            geometry.elements = molecule.topology.elements.clone();
-            geometry.positions = molecule.positions.clone();
-            geometry.bonds = molecule.topology.bonds.clone();
-            if geometry.bonds.is_empty() {
-                geometry.bonds = detect_bonds(&geometry.elements, &geometry.positions);
+            geometry.topology = if molecule.topology.bond_orders.is_some() {
+                molecule.topology.clone()
+            } else {
+                Topology::new(
+                    molecule.topology.elements.clone(),
+                    molecule.topology.bonds.clone(),
+                )
+            };
+            geometry.positions = viewer.snapshot_positions();
+            if geometry.topology.bond_orders.is_none() && geometry.topology.bonds.is_empty() {
+                geometry.topology.bonds = viewer
+                    .appearance
+                    .find_bonds(&geometry.topology.elements, &geometry.positions);
             }
             geometry.groups.resize(geometry.positions.len(), 0);
             camera = viewer.camera.clone();
@@ -98,6 +107,9 @@ impl StructureEditor {
     pub fn is_empty(&self) -> bool {
         self.geometry.positions.is_empty()
     }
+    pub fn atom_count(&self) -> usize {
+        self.geometry.positions.len()
+    }
     pub fn modified(&self) -> bool {
         self.geometry.modified || self.preview.is_some()
     }
@@ -121,7 +133,7 @@ impl StructureEditor {
         self.geometry.positions[i].into()
     }
     pub fn element(&self, i: usize) -> Element {
-        self.geometry.elements[i]
+        self.geometry.topology.elements[i]
     }
     pub fn atom_radius(&self, i: usize) -> f32 {
         self.display
@@ -132,7 +144,10 @@ impl StructureEditor {
     }
     pub fn selected_atom(&self) -> Option<(Element, Vec3)> {
         let i = self.selected()?;
-        Some((self.geometry.elements[i], self.geometry.positions[i].into()))
+        Some((
+            self.geometry.topology.elements[i],
+            self.geometry.positions[i].into(),
+        ))
     }
     pub fn select(&mut self, index: Option<usize>) {
         self.finish_move();
@@ -188,9 +203,7 @@ impl StructureEditor {
         self.record(self.geometry.clone());
         let i = self.geometry.positions.len();
         self.geometry.selection = vec![i];
-        self.geometry.positions.push(position.to_array());
-        self.geometry.elements.push(element);
-        self.geometry.groups.push(0);
+        self.geometry.push_atom(element, position, 0);
         self.refresh_contacts();
     }
     pub fn remove(&mut self) {
@@ -203,10 +216,16 @@ impl StructureEditor {
     pub fn replace_element(&mut self, element: Element) {
         self.finish_move();
         if let Some(i) = self.selected()
-            && self.geometry.elements[i] != element
+            && self.geometry.topology.elements[i] != element
         {
             self.record(self.geometry.clone());
-            self.geometry.elements[i] = element;
+            self.geometry.topology.elements[i] = element;
+            if let Some(name) = self.geometry.topology.names.get_mut(i) {
+                name.clear();
+            }
+            if let Some(kind) = self.geometry.topology.sybyl_types.get_mut(i) {
+                kind.clear();
+            }
             self.refresh_contacts();
         }
     }
@@ -279,20 +298,26 @@ impl StructureEditor {
             self.stale = Stale::Scene;
         }
     }
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     pub fn calculation_input(&self) -> calculation::Input {
         calculation::Input {
-            elements: self.geometry.elements.clone(),
+            elements: self.geometry.topology.elements.clone(),
             positions: self.geometry.positions.clone(),
         }
     }
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(all(
+        feature = "calculation",
+        not(any(target_arch = "wasm32", target_os = "android"))
+    ))]
     pub fn apply_optimization(&mut self, output: &calculation::Output) -> Result<(), String> {
         let optimized = output.optimized.as_ref().ok_or("No converged geometry")?;
         if self.preview.is_some()
             || self.calculation_input() != output.input
-            || optimized.elements != self.geometry.elements
+            || optimized.elements != self.geometry.topology.elements
         {
             return Err("The draft has changed since this calculation. Save the result separately or restore the original geometry.".into());
         }
@@ -311,10 +336,24 @@ impl StructureEditor {
 
     pub fn xyz(&self) -> String {
         let mut text = format!("{}\nMolviz\n", self.geometry.positions.len());
-        for (element, [x, y, z]) in self.geometry.elements.iter().zip(&self.geometry.positions) {
+        for (element, [x, y, z]) in self
+            .geometry
+            .topology
+            .elements
+            .iter()
+            .zip(&self.geometry.positions)
+        {
             writeln!(text, "{} {x} {y} {z}", element.symbol()).unwrap();
         }
         text
+    }
+
+    pub fn export_structure(&self) -> export::Structure {
+        export::Structure {
+            name: "Draft".into(),
+            positions: self.geometry.positions.clone(),
+            ..export::Structure::from_topology(&self.geometry.topology)
+        }
     }
 
     /// Open exactly what Save XYZ would write, including the text source, without
@@ -330,6 +369,11 @@ impl StructureEditor {
         );
         if let Some(error) = viewer.error.take() {
             return Err(error);
+        }
+        if let Some(m) = &mut viewer.molecule {
+            m.topology.clone_from(&self.geometry.topology);
+            m.bonds_from_file = m.topology.bond_orders.is_some();
+            m.charges = topology_charges(Vec::new(), &m.topology);
         }
         viewer.inherit_view(&self.display);
         viewer.camera.rotation = self.camera.rotation;
@@ -348,7 +392,7 @@ impl StructureEditor {
     /// Hit test the visible part of a bond after testing the atom spheres.
     /// The end nearest the pointer becomes the moving end.
     pub fn pick_bond(&self, origin: Vec3, direction: Vec3) -> Option<[usize; 2]> {
-        if self.display.style() == AtomStyle::Spacefill || !self.display.appearance().show_bonds {
+        if !self.display.appearance().show_bonds {
             return None;
         }
         let hit_radius = (self.display.style().bond_radius()
@@ -356,9 +400,16 @@ impl StructureEditor {
             .max(BOND_RADIUS);
         let ray = direction.try_normalize()?;
         self.geometry
+            .topology
             .bonds
             .iter()
             .filter_map(|&bond| {
+                if !self
+                    .display
+                    .draws_bond(&self.geometry.topology.elements, bond)
+                {
+                    return None;
+                }
                 let [a, b] = bond.map(|i| i as usize);
                 let start = self.position(a) - origin;
                 let axis = self.position(b) - self.position(a);
@@ -380,7 +431,7 @@ impl StructureEditor {
             .map(|(_, pair)| pair)
     }
     fn display_radius(&self, element: Element) -> f32 {
-        self.display.style().atom_radius(element) * self.display.appearance().radius_factor(element)
+        self.display.displayed_radius(element, false)
     }
     pub fn required_distance(&self, aspect: f32) -> f32 {
         let mut camera = self.camera.clone();
@@ -391,6 +442,7 @@ impl StructureEditor {
     fn fit_atoms(&self, camera: &mut OrbitCamera, center: Vec3, aspect: f32) {
         let radii = self
             .geometry
+            .topology
             .elements
             .iter()
             .map(|&e| self.display_radius(e))
@@ -411,7 +463,7 @@ impl StructureEditor {
                 .geometry
                 .positions
                 .iter()
-                .zip(&self.geometry.elements)
+                .zip(&self.geometry.topology.elements)
                 .map(|(&p, &e)| Vec3::from(p).distance(center) + self.display_radius(e))
                 .fold(0., f32::max);
             camera.fit(center, radius, aspect);
@@ -433,11 +485,7 @@ impl StructureEditor {
                 .as_mut()
                 .expect("draft has a geometry");
             if self.stale == Stale::Scene {
-                molecule
-                    .topology
-                    .elements
-                    .clone_from(&self.geometry.elements);
-                molecule.topology.bonds.clone_from(&self.geometry.bonds);
+                molecule.topology.clone_from(&self.geometry.topology);
             }
             molecule.positions.clone_from(&self.geometry.positions);
             self.display.stale = self.display.stale.max(self.stale);
@@ -449,7 +497,18 @@ impl StructureEditor {
     /// The caller can change presentation without writing into the undo stack.
     pub fn configure_view(&mut self, change: impl FnOnce(&mut Viewer)) {
         self.prepare_display();
+        let limits = (
+            self.display.appearance.covalent_scale,
+            self.display.appearance.covalent_scales.clone(),
+        );
         change(&mut self.display);
+        if (limits.0 != self.display.appearance.covalent_scale
+            || limits.1 != self.display.appearance.covalent_scales)
+            && self.geometry.topology.bond_orders.is_none()
+            && let Some(m) = &self.display.molecule
+        {
+            self.geometry.topology.bonds.clone_from(&m.topology.bonds);
+        }
         self.camera = self.display.camera.clone();
         if self.display.labels == Labels::Charges {
             self.display.labels = Labels::None;

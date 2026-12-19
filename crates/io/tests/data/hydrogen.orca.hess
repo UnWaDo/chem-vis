@@ -1,0 +1,42 @@
+$orca_hessian_file
+$hessian
+6
+# Omitted force constants. The separate normal_modes table is what matters.
+$vibrational_frequencies
+6
+0 0
+1 0
+2 0
+3 0
+4 0
+5 1806.49
+$normal_modes
+6 6
+     0 1 2 3 4
+0    0 0 0 0 0
+1    0 0 0 0 0
+2    0 0 0 0 0
+3    0 0 0 0 0
+4    0 0 0 0 0
+5    0 0 0 0 0
+     5
+0    0
+1    0
+2   -7.071D-01
+3    0
+4    0
+5    7.071E-01
+
+$atoms
+2
+H 1.008 0.0 0.0 0.0
+H 1.008 0.0 0.0 1.4
+$ir_spectrum
+6
+0 0 0 0 0
+0 0 0 0 0
+0 0 0 0 0
+0 0 0 0 0
+0 0 0 0 0
+1806.49 0.003504 0 0 0
+$end

@@ -62,10 +62,14 @@ fn prefetch(source: &WebDav, key: &str, data_dir: Option<&Path>) {
     if let Some(storage) = &storage {
         let _ = storage.save_index(key, &index);
     }
+    let modules = storage
+        .as_ref()
+        .map(|s| s.settings().modules)
+        .unwrap_or_default();
     let mut total = 0;
     let wanted: Vec<&str> = files
         .iter()
-        .filter(|(entry, _)| entry.size <= PREFETCH_FILE)
+        .filter(|(entry, format)| modules.reader_enabled(*format) && entry.size <= PREFETCH_FILE)
         .take_while(|(entry, _)| {
             total += entry.size;
             total <= PREFETCH_TOTAL

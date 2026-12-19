@@ -472,7 +472,7 @@ impl Viewer {
         }
         doc.view = view;
         let (step, mode) = (doc.last_step, doc.last_mode);
-        self.set_section(section);
+        self.load_section(section);
         match view {
             ResultView::Frequencies => self.set_mode(mode),
             ResultView::Optimization => {

@@ -1,3 +1,5 @@
+#![cfg(feature = "orbitals")]
+
 use molviz_io::{Format, detect_format, open};
 use std::io::Cursor;
 #[test]

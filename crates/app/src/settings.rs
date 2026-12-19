@@ -32,6 +32,16 @@ pub struct Settings {
     /// Each view is a self-contained, separately versioned TOML document.
     pub view_presets: BTreeMap<String, String>,
     pub default_view: Option<String>,
+    /// Kept separate so a user preset may also be called "Print".
+    pub default_builtin_view: Option<String>,
+    pub modules: crate::modules::Selection,
+    /// Manifests only. Module binaries are read on explicit invocation.
+    pub extensions: BTreeMap<String, String>,
+    pub export_templates: BTreeMap<String, crate::export::SavedTemplate>,
+    /// Patterns are chosen manually for a particular Multiple XYZ document.
+    pub xyz_energy_rules: BTreeMap<String, crate::xyz_energy::XyzEnergyRule>,
+    /// Opaque entries let a build without the editor preserve the library.
+    pub fragments: BTreeMap<String, String>,
     /// Choices of the interface, such as units, by name.
     pub preferences: BTreeMap<String, String>,
 }
@@ -70,6 +80,7 @@ pub fn type_map_table(map: &TypeMap) -> BTreeMap<String, String> {
 #[serde(default)]
 struct IndexFile {
     version: u32,
+    readers: Vec<String>,
     files: BTreeMap<String, IndexRecord>,
 }
 
@@ -79,6 +90,15 @@ struct IndexRecord {
     size: u64,
     modified: Option<u64>,
     format: Option<String>,
+}
+
+fn compiled_readers() -> Vec<String> {
+    use crate::modules::Builtin::*;
+    [Orca, Gaussian, Lammps, Md, H5md, Orbitals, Structures]
+        .into_iter()
+        .filter(|m| m.available())
+        .map(|m| m.key().to_owned())
+        .collect()
 }
 
 /// Puts `item` first in a list of recent things, without repeats.
@@ -91,11 +111,11 @@ pub fn remember(list: &mut Vec<String>, item: &str) {
 /// The folder of the app's own files.
 #[derive(Debug, Clone)]
 pub struct Storage {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 #[cfg(target_arch = "wasm32")]
-fn browser_storage() -> Option<web_sys::Storage> {
+pub(crate) fn browser_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
@@ -214,7 +234,7 @@ impl Storage {
         if file.version > INDEX_VERSION {
             return IndexCache::new();
         }
-        let refresh_unknown = file.version < INDEX_VERSION;
+        let refresh_unknown = file.version < INDEX_VERSION || file.readers != compiled_readers();
         file.files
             .into_iter()
             .filter(|(_, record)| !refresh_unknown || record.format.is_some())
@@ -235,6 +255,7 @@ impl Storage {
     pub fn save_index(&self, key: &str, cache: &IndexCache) -> io::Result<()> {
         let file = IndexFile {
             version: INDEX_VERSION,
+            readers: compiled_readers(),
             files: cache
                 .iter()
                 .map(|(path, known)| {

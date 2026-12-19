@@ -7,7 +7,7 @@ mod model;
 mod typemap;
 
 pub use bond_order::{BondOrder, bond_orders};
-pub use bonds::detect_bonds;
+pub use bonds::{detect_bonds, detect_bonds_with};
 pub use element::Element;
 pub use model::{
     CalcResult, Cell, ChargeSet, Excitation, Excitations, Frame, FrameClock, FrameSet,
