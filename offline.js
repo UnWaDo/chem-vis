@@ -1,8 +1,8 @@
 const ASSETS = [
-    "static/9c067f69d4fcca67bdaa/browser.js",
-    "static/9c067f69d4fcca67bdaa/molviz_web.js",
-    "static/9c067f69d4fcca67bdaa/molviz_web_bg.wasm",
-    "static/9c067f69d4fcca67bdaa/webdav.js",
+    "static/c5ec52d14ac55a848eb3/browser.js",
+    "static/c5ec52d14ac55a848eb3/molviz_web.js",
+    "static/c5ec52d14ac55a848eb3/molviz_web_bg.wasm",
+    "static/c5ec52d14ac55a848eb3/webdav.js",
 ];
 // The build prepends ASSETS, the exact files of this release.
 const prefix = "molviz-shell:" + self.registration.scope + ":";

@@ -48,20 +48,20 @@
 <input type="file" id="folder" webkitdirectory multiple hidden>
 <dialog id="dav-help" aria-labelledby="dav-heading">
   <h2 id="dav-heading">Could not reach WebDAV</h2>
-  <p>Check your connection. If the server blocks browser access, download the file or folder from the share and open it here. ZIP archives can be opened directly.</p>
+  <p>Check your connection. If the server blocks browser access, open the share in a new tab and use its Download button. Return here and open the file or ZIP without extracting it.</p>
   <details><summary>Server settings for direct access</summary>
     <p>Allow the origin <code></code> in CORS. Respond to OPTIONS without authentication.
     Allow PROPFIND and GET with Authorization, Depth, Content-Type and Range. Expose Content-Range. Use HTTPS for both sites.</p>
   </details>
   <footer>
-    <a target="_blank" rel="noopener noreferrer" hidden>Download from share</a>
+    <a target="_blank" rel="noopener noreferrer" hidden>Open share</a>
     <button id="dav-pick">Open file or ZIP…</button>
     <button id="dav-close">Close</button>
   </footer>
 </dialog>
 <div id="status" role="status">Loading Molviz…</div>
 <script type="module">
-  import("./static/9c067f69d4fcca67bdaa/browser.js")
+  import("./static/c5ec52d14ac55a848eb3/browser.js")
     .catch(error => { document.querySelector("#status").textContent = error.message || String(error); });
 </script>
 </html>

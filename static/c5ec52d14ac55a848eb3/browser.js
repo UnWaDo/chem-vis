@@ -1,5 +1,5 @@
 import init, {start, BrowserProject, add_cube, extension_file, open_file, open_error} from "./molviz_web.js";
-import {archiveUrl, listRemote, readRemote} from "./webdav.js";
+import {shareUrl, listRemote, readRemote} from "./webdav.js";
 
 let database;
 function db() {
@@ -117,11 +117,11 @@ function showDavHelp(link) {
   // A denied preflight and a network error are intentionally indistinguishable
   // to fetch. Offer a user-initiated download, never a third-party proxy.
   const help = document.querySelector("#dav-help");
-  const download = help.querySelector("a");
-  const archive = archiveUrl(link);
-  download.hidden = !archive;
-  if (archive) download.href = archive;
-  else download.removeAttribute("href");
+  const anchor = help.querySelector("a");
+  const url = shareUrl(link);
+  anchor.hidden = !url;
+  if (url) anchor.href = url;
+  else anchor.removeAttribute("href");
   help.querySelector("code").textContent = location.origin;
   if (!help.open) help.showModal();
 }
