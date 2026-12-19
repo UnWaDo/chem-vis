@@ -3,6 +3,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#181a20">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23181a20'/%3E%3Cpath d='M6 22 16 11 26 22' fill='none' stroke='%23a1c3de' stroke-width='3'/%3E%3Ccircle cx='16' cy='11' r='6' fill='%23ff5247'/%3E%3Cg fill='white'%3E%3Ccircle cx='6' cy='22' r='4'/%3E%3Ccircle cx='26' cy='22' r='4'/%3E%3C/g%3E%3C/svg%3E">
 <title>Molviz — molecular viewer</title>
 <style>
   html,body,canvas { margin:0; width:100%; height:100%; overflow:hidden }
@@ -24,6 +25,15 @@
   @media (pointer:coarse) { .repo-link { width:44px; height:44px } }
   #status { position:absolute; inset:0; display:grid; place-content:center; padding:2rem; text-align:center }
   #status[hidden] { display:none }
+  #dav-help { color-scheme:light dark; color:CanvasText; background:Canvas; width:min(28rem,80vw);
+    font:15px/1.45 system-ui,sans-serif; padding:1.3rem; border:1px solid GrayText; border-radius:12px }
+  #dav-help::backdrop { background:#0008 }
+  #dav-help h2 { margin:0; font-size:1.15rem }
+  #dav-help code { overflow-wrap:anywhere }
+  #dav-help footer { display:flex; gap:0.6rem; flex-wrap:wrap; margin-top:1rem }
+  #dav-help button, #dav-help a { font:inherit; border:1px solid GrayText; border-radius:6px; cursor:pointer;
+    background:ButtonFace; color:ButtonText; padding:.35rem .65rem; text-decoration:none }
+  #dav-help a { background:#175db4; border-color:#175db4; color:white }
 </style>
 <canvas id="viewer" aria-label="Molviz molecular viewer"></canvas>
 <a class="repo-link" href="https://github.com/UnWaDo/chem-vis" target="_blank" rel="noopener noreferrer"
@@ -33,11 +43,25 @@
   </svg>
 </a>
 <input type="file" id="picker" multiple hidden>
+<input type="file" id="extension" accept=".wasm" hidden>
 <input type="file" id="cubes" accept=".cub,.cube" multiple hidden>
 <input type="file" id="folder" webkitdirectory multiple hidden>
+<dialog id="dav-help" aria-labelledby="dav-heading">
+  <h2 id="dav-heading">Could not reach WebDAV</h2>
+  <p>Check your connection. If the server blocks browser access, download the file or folder from the share and open it here. ZIP archives can be opened directly.</p>
+  <details><summary>Server settings for direct access</summary>
+    <p>Allow the origin <code></code> in CORS. Respond to OPTIONS without authentication.
+    Allow PROPFIND and GET with Authorization, Depth, Content-Type and Range. Expose Content-Range. Use HTTPS for both sites.</p>
+  </details>
+  <footer>
+    <a target="_blank" rel="noopener noreferrer" hidden>Download from share</a>
+    <button id="dav-pick">Open file or ZIP…</button>
+    <button id="dav-close">Close</button>
+  </footer>
+</dialog>
 <div id="status" role="status">Loading Molviz…</div>
 <script type="module">
-  import("./static/3362739357d783eb22c2/browser.js")
+  import("./static/9c067f69d4fcca67bdaa/browser.js")
     .catch(error => { document.querySelector("#status").textContent = error.message || String(error); });
 </script>
 </html>

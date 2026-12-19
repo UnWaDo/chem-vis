@@ -4,9 +4,23 @@ function headers(access) {
   return {Authorization: "Basic " + btoa(Array.from(pair, byte => String.fromCharCode(byte)).join(""))};
 }
 
+// A navigation can download a public archive even when the DAV server does not
+// permit cross-origin reads. Never put the Basic auth credentials in this URL.
+export function archiveUrl(link) {
+  const url = new URL(link);
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+      url.pathname.split("/").includes("remote.php")) return null;
+  const share = url.pathname.match(/^(.*\/s\/[a-zA-Z0-9_-]+)(?:\/download)?\/?$/);
+  if (!share) return null;
+  url.pathname = share[1] + "/download";
+  url.search = url.hash = "";
+  return url.href;
+}
+
 function request(access, url, options) {
   // Never forward the supplied credentials through redirects or to a listing-provided origin.
-  if (url.origin !== access.url.origin || !url.pathname.startsWith(access.url.pathname)) {
+  if (url.origin !== access.url.origin || url.username || url.password ||
+      !url.pathname.startsWith(access.url.pathname)) {
     throw new Error("WebDAV returned a path outside the selected folder.");
   }
   return fetch(url, {...options, signal:AbortSignal.timeout(60000), redirect:"error", credentials:"omit", referrerPolicy:"no-referrer",
@@ -26,11 +40,17 @@ function parseListing(xml, base, folder) {
   for (const response of dav(doc, "response")) {
     const href = dav(response, "href")[0]?.textContent;
     if (!href) continue;
-    const url = new URL(href, folder);
-    if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname) || url.search || url.hash) continue;
-    const relative = url.pathname.slice(base.pathname.length).replace(/\/$/, "");
-    if (!relative) continue;
-    const parts = relative.split("/").map(decodeURIComponent);
+    let url, parts;
+    try {
+      url = new URL(href.trim(), folder);
+      if (url.origin !== base.origin || url.username || url.password || url.search || url.hash) continue;
+      // Servers can re-encode paths (e.g. '+' vs '%2B'). Compare components
+      // after decoding, retaining the original base for subsequent requests.
+      const root = base.pathname.slice(0, -1).split("/").map(decodeURIComponent);
+      const path = url.pathname.replace(/\/$/, "").split("/").map(decodeURIComponent);
+      if (path.length <= root.length || root.some((p, i) => path[i] !== p)) continue;
+      parts = path.slice(root.length);
+    } catch { continue; }
     if (parts.some(p => !p || p === "." || p === ".." || /[\\/\0]/.test(p))) continue;
     const properties = dav(response, "propstat")
       .filter(stat => /\s2\d\d(?:\s|$)/.test(dav(stat, "status")[0]?.textContent || ""))
@@ -38,7 +58,7 @@ function parseListing(xml, base, folder) {
     if (!properties.length) continue;
     const property = name => properties.flatMap(prop => dav(prop, name))[0];
     const sizeText = property("getcontentlength")?.textContent;
-    const size = sizeText ? Number(sizeText) : null;
+    const size = sizeText && /^\d+$/.test(sizeText.trim()) ? Number(sizeText) : null;
     const modified = property("getlastmodified")?.textContent;
     entries.push({path:parts.join("/"), size, folder:Boolean(property("collection")),
       version:property("getetag")?.textContent || (modified && modified + "/" + size) || ""});
@@ -58,6 +78,9 @@ export async function listRemote(access) {
     visited.add(folder.href);
     const response = await request(access, folder, {method:"PROPFIND", headers:{Depth:"1", "Content-Type":"application/xml"},
       body:'<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/><d:getlastmodified/></d:prop></d:propfind>'});
+    if (response.status === 401 || response.status === 403) {
+      throw new Error("WebDAV denied access. Check the link, user name and password (HTTP " + response.status + ").");
+    }
     if (!response.ok) throw new Error("WebDAV listing failed (HTTP " + response.status + ").");
     for (const entry of parseListing(await response.text(), access.url, folder)) {
       if (entry.folder) folders.push(fileUrl(access, entry.path, true));
@@ -87,7 +110,8 @@ export async function readRemote(access, entry, length) {
   const range = response.headers.get("content-range")?.match(/^bytes 0-\d+\/(\d+)$/i);
   const size = response.headers.get("content-length");
   if (range) entry.size = Number(range[1]);
-  else if (response.status === 200 && size !== null) entry.size = Number(size);
+  else if (response.status === 200 && entry.size == null && size !== null &&
+      response.headers.get("content-encoding") == null) entry.size = Number(size);
   // Stop even if Range was ignored; indexing should never buffer an entire trajectory.
   const reader = response.body.getReader();
   const head = new Uint8Array(length);
